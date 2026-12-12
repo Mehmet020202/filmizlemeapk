@@ -1,0 +1,186 @@
+import {api, episodeTitle, looksLikeHls, playableSources, subtitlesFor} from './api';
+import type {EpisodeItem, MediaItem, StreamResult} from './api';
+import {recordProgress, resumePosition} from './history';
+import {maxVideoHeight} from './quality';
+import {addWatchTime} from './stats';
+import {setBackgroundPaused} from './background';
+import {getSettings} from './settings';
+import {sourceDisplayName} from './sourceLabel';
+
+/** Yerel oynatıcı açıkken izleme geçmişi en çok bu aralıkla yazılır. */
+const HISTORY_EVERY_MS = 30_000;
+/** Bu kadar süre ilerleme bildirimi gelmezse oynatıcı kapanmış sayılır. */
+const PLAYER_GONE_MS = 9_000;
+
+/** Bekleyen ilerlemeyi yazar ve arka plan işlerini serbest bırakır (oynatıcı kapanınca). */
+let releaseNative: (() => void) | null = null;
+if (typeof document !== 'undefined') {
+  // Oynatıcı kapanıp sayfa yeniden göründüğünde beklemeden yaz.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') releaseNative?.();
+  });
+}
+
+/** Native side of the Android build (MainActivity.PlayerBridge → PlayerActivity). */
+interface PlayerBridge {
+  play(payload: string): boolean;
+}
+
+function bridge(): PlayerBridge | null {
+  return (window as unknown as {OzgurceizlePlayer?: PlayerBridge}).OzgurceizlePlayer ?? null;
+}
+
+/** True on Android phones and TVs, where playback uses ExoPlayer instead of the web player. */
+export function hasNativePlayer(): boolean {
+  return bridge() !== null;
+}
+
+/**
+ * Opens the native player with every source of the title, starting at the
+ * chosen one; the native side falls back to the next source on its own.
+ */
+/** The episode after `episode` in season/episode order, if any. */
+function episodeAfter(item: MediaItem, episode: EpisodeItem): EpisodeItem | null {
+  const sorted = [...item.episodes].sort((a, b) => a.season - b.season || a.episode - b.episode);
+  const at = sorted.findIndex(e => e.url === episode.url);
+  return at >= 0 ? (sorted[at + 1] ?? null) : null;
+}
+
+/** Süresi dolan link yenilemesi; aynı içerikte en fazla bu kadar. */
+const MAX_REFRESHES = 3;
+
+export function playNatively(
+  title: string,
+  stream: StreamResult,
+  startIndex = 0,
+  startAt = 0,
+  history?: {item: MediaItem | null; episode: EpisodeItem | null},
+  refreshes = 0,
+): boolean {
+  const native = bridge();
+  if (!native) return false;
+  const refreshTarget = history?.item ? {item: history.item, episode: history.episode} : null;
+  const canRefresh = Boolean(refreshTarget) && refreshes < MAX_REFRESHES;
+  // Tüm kaynaklar uzun izlemeden sonra düşerse (imzalı link ~1 saatte dolar)
+  // native oynatıcı kapanır ve buradan taze link istenir; aynı saniyeden devam.
+  (window as unknown as {__ozNativeRefresh?: (position: number, sourceIndex: number) => void}).__ozNativeRefresh =
+    canRefresh && refreshTarget
+      ? (position, sourceIndex) => {
+          void (async () => {
+            try {
+              const fresh = refreshTarget.episode
+                ? await api.episodeStream(refreshTarget.item, refreshTarget.episode, true)
+                : await api.movieStream(refreshTarget.item, true);
+              if (!fresh || playableSources(fresh).length === 0) return;
+              const oldLabel = playableSources(stream)[sourceIndex]?.label;
+              const same = playableSources(fresh).findIndex(v => v.label === oldLabel);
+              playNatively(title, fresh, same >= 0 ? same : 0, position, history, refreshes + 1);
+            } catch {
+              /* yenilenemedi: kullanıcı listeden tekrar açabilir */
+            }
+          })();
+        }
+      : undefined;
+  // Next episode: the native player shows a button (and starts it on its own
+  // when an episode ends); this resolves its stream and reopens the player.
+  const next = history?.item && history.episode ? episodeAfter(history.item, history.episode) : null;
+  const show = history?.item ?? null;
+  (window as unknown as {__ozNativeNext?: () => void}).__ozNativeNext =
+    next && show
+      ? () => {
+          void (async () => {
+            try {
+              const nextStream = await api.episodeStream(show, next);
+              if (!nextStream || playableSources(nextStream).length === 0) return;
+              playNatively(`${show.title} • ${episodeTitle(next)}`, nextStream, 0, resumePosition(show, next), {
+                item: show,
+                episode: next,
+              });
+            } catch {
+              /* açılamadı: kullanıcı dizi penceresinden seçebilir */
+            }
+          })();
+        }
+      : undefined;
+  // The native player reports its position back (MainActivity.reportProgress);
+  // it lands in the same watch history as the web player.
+  const target = history?.item ? {item: history.item, episode: history.episode} : null;
+  // Reports come every 5 s; the gap between two of them is time actually watched (a seek makes a jump that is skipped).
+  let last = startAt;
+  /*
+   * Geçmişe her yazış bütün ana sayfayı (şeritler, kartlardaki ilerleme çubukları)
+   * yeniden çizdirir ve geçmişin tamamını depoya yazar. Bildirimler 5 saniyede bir
+   * geldiği için zayıf TV kutularında bu, video oynarken düzenli takılma demekti.
+   * Son konum bellekte tutulur; yarım dakikada bir ve oynatıcı kapanınca yazılır.
+   */
+  let pending: {position: number; duration: number} | null = null;
+  let savedAt = Date.now();
+  let goneTimer: number | undefined;
+  const flush = () => {
+    if (pending && target) recordProgress(target.item, target.episode, pending.position, pending.duration);
+    pending = null;
+    savedAt = Date.now();
+  };
+  // Bu oturum kapandı mı: kapandıktan sonra gelen bildirim (oynatıcının kapanırken yolladığı
+  // son konum, sayfa göründükten sonra da gelebilir) bekletilmez ve zamanlayıcı kurmaz.
+  let isClosed = false;
+  releaseNative?.();
+  const release = () => {
+    if (isClosed) return;
+    isClosed = true;
+    window.clearTimeout(goneTimer);
+    flush();
+    // Araya yeni bir oynatma girdiyse duraklatma ve kapanış onundur; dokunulmaz.
+    if (releaseNative === release) {
+      setBackgroundPaused(false);
+      releaseNative = null;
+    }
+  };
+  releaseNative = release;
+  (window as unknown as {__ozNativeProgress?: (position: number, duration: number) => void}).__ozNativeProgress =
+    target
+      ? (position, duration) => {
+          const delta = position - last;
+          last = position;
+          if (delta > 0 && delta <= 15) addWatchTime(delta, target.episode ? 'series' : 'movie', target.item.title);
+          pending = {position, duration};
+          if (isClosed) {
+            // Kapanış konumu: hemen yazılır ki "kaldığın yerden devam et" eski konumu okumasın.
+            flush();
+            return;
+          }
+          if (Date.now() - savedAt >= HISTORY_EVERY_MS) flush();
+          // Bildirimler kesilince (oynatıcı kapandı) son konum yazılır, taramalar sürer.
+          setBackgroundPaused(true);
+          window.clearTimeout(goneTimer);
+          goneTimer = window.setTimeout(release, PLAYER_GONE_MS);
+        }
+      : undefined;
+  const sources = playableSources(stream).map((s, i) => ({
+    label: sourceDisplayName(s.label, i),
+    url: s.streamUrl,
+    isHls: looksLikeHls(s),
+    subtitles: subtitlesFor(s, stream).map(t => ({
+      url: t.file,
+      label: t.label,
+      language: t.language,
+      default: t.default,
+    })),
+  }));
+  if (sources.length === 0) return false;
+  // Video oynarken arkadaki taramalar bekler. Süresi bilinmeyen içerikte ilerleme bildirimi
+  // gelmez; o durumda sayfa yeniden görününce (ya da en geç bir dakika sonra) serbest kalır.
+  setBackgroundPaused(true);
+  goneTimer = window.setTimeout(release, 60_000);
+  return native.play(JSON.stringify({
+      title,
+      startIndex,
+      startAt,
+      sources,
+      maxHeight: maxVideoHeight(),
+      // Gece modu: yüksek sesler kısılır, konuşmalar duyulur (Android'de DynamicsProcessing).
+      night: getSettings().nightMode,
+      canRefresh,
+      next: next ? episodeTitle(next) : null,
+    }));
+}

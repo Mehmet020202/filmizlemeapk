@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false,
+    "module": "ESNext",
+    "types": ["vite/client"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "paths": {
+      "@/*": ["./*"],
+      "@tauri-apps/api/core": ["./src/shims/tauri.ts"],
+      "@tauri-apps/api/app": ["./src/shims/tauri.ts"],
+      "@tauri-apps/api/event": ["./src/shims/tauri.ts"],
+      "@tauri-apps/api/window": ["./src/shims/tauri.ts"],
+      "@tauri-apps/api/dpi": ["./src/shims/tauri.ts"],
+      "@tauri-apps/plugin-notification": ["./src/shims/tauri.ts"],
+      "@tauri-apps/plugin-updater": ["./src/shims/tauri.ts"],
+      "@tauri-apps/plugin-process": ["./src/shims/tauri.ts"]
+    },
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "exclude": ["dist"]
+}

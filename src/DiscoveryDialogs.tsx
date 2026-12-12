@@ -1,0 +1,835 @@
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {invoke} from '@tauri-apps/api/core';
+import {getVersion} from '@tauri-apps/api/app';
+import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Stack';
+import {Grid} from '@astryxdesign/core/Grid';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button} from '@astryxdesign/core/Button';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Spinner} from '@astryxdesign/core/Spinner';
+import {Center} from '@astryxdesign/core/Center';
+import {Icon} from '@astryxdesign/core/Icon';
+import {DownloadSimple, Play} from '@phosphor-icons/react';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Link} from '@astryxdesign/core/Link';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Divider} from '@astryxdesign/core/Divider';
+import {ProgressBar} from '@astryxdesign/core/ProgressBar';
+import {Selector} from '@astryxdesign/core/Selector';
+import {Switch} from '@astryxdesign/core/Switch';
+import {Token} from '@astryxdesign/core/Token';
+import {useToast} from '@astryxdesign/core/Toast';
+
+import type {MediaItem} from './api';
+import {errorText} from './api';
+import {resolveTmdbRef, useTmdbKey} from './artwork';
+import {
+  cancelDownload,
+  deleteDownload,
+  formatBytes,
+  formatEta,
+  listDownloads,
+  saveDownloadToDevice,
+  updateDownloadSettings,
+  useDownloadSettings,
+} from './downloads';
+import type {DownloadItem} from './downloads';
+import {followedSeries} from './follow';
+import {isWatched} from './history';
+import {BackdropCard} from './MediaGrid';
+import {metaOf, useMetaVersion} from './meta';
+import {ReleaseNotesView} from './ReleaseNotesView';
+import {remoteStart, remoteStatus, remoteStop} from './remoteControl';
+import type {RemoteInfo} from './remoteControl';
+import {ratingOf} from './robot';
+import {fetchDetails, formatDate} from './tmdbData';
+import {isTauriRuntime} from './webApi';
+
+/* ───────────────────────── Bugün ne izlesem? ───────────────────────── */
+
+type Mood = 'laugh' | 'tense' | 'thrill' | 'feel' | 'think' | 'any';
+type Length = 'short' | 'normal' | 'long' | 'episode';
+type Company = 'solo' | 'partner' | 'family' | 'friends';
+
+const MOODS: Array<{value: Mood; label: string; genres: string[]}> = [
+  {value: 'laugh', label: 'Güldürsün', genres: ['Komedi', 'Animasyon', 'Aile']},
+  {value: 'tense', label: 'Gersin', genres: ['Gerilim', 'Korku', 'Suç', 'Gizem']},
+  {value: 'thrill', label: 'Heyecanlandırsın', genres: ['Aksiyon', 'Macera', 'Bilim Kurgu', 'Fantastik']},
+  {value: 'feel', label: 'Duygulandırsın', genres: ['Dram', 'Romantik', 'Biyografi', 'Müzik']},
+  {value: 'think', label: 'Düşündürsün', genres: ['Belgesel', 'Tarih', 'Gizem', 'Dram']},
+  {value: 'any', label: 'Fark etmez', genres: []},
+];
+const LENGTHS: Array<{value: Length; label: string}> = [
+  {value: 'episode', label: 'Bir dizi bölümü kadar'},
+  {value: 'short', label: 'Bir buçuk saat'},
+  {value: 'normal', label: 'İki saat'},
+  {value: 'long', label: 'Vaktim bol'},
+];
+const COMPANIES: Array<{value: Company; label: string}> = [
+  {value: 'solo', label: 'Tek başıma'},
+  {value: 'partner', label: 'Sevdiğimle'},
+  {value: 'family', label: 'Çocuklarla'},
+  {value: 'friends', label: 'Arkadaşlarla'},
+];
+const FAMILY_SAFE = ['Aile', 'Animasyon', 'Komedi', 'Macera', 'Fantastik', 'Müzik', 'Belgesel'];
+const FAMILY_BLOCKED = ['Korku', 'Gerilim', 'Suç', 'Savaş'];
+const COMPANY_BONUS: Record<Company, string[]> = {
+  solo: [],
+  partner: ['Romantik', 'Dram', 'Komedi'],
+  family: FAMILY_SAFE,
+  friends: ['Komedi', 'Aksiyon', 'Korku'],
+};
+
+function pickFor(catalog: MediaItem[], mood: Mood, length: Length, company: Company, seed: number): MediaItem[] {
+  const wanted = MOODS.find(m => m.value === mood)?.genres ?? [];
+  const scored: Array<{item: MediaItem; score: number}> = [];
+  let state = seed || 1;
+  const random = () => {
+    state = (state * 1103515245 + 12345) & 0x7fffffff;
+    return state / 0x7fffffff;
+  };
+  for (const item of catalog) {
+    if (length === 'episode' ? item.mediaType !== 'series' : item.mediaType !== 'movie') continue;
+    if (isWatched(item)) continue;
+    const meta = metaOf(item);
+    const genres = meta?.genres ?? [];
+    if (company === 'family') {
+      if (genres.some(g => FAMILY_BLOCKED.includes(g))) continue;
+      if (genres.length > 0 && !genres.some(g => FAMILY_SAFE.includes(g))) continue;
+    }
+    const minutes = meta?.durationMin ?? 0;
+    if (length === 'short' && minutes > 100) continue;
+    if (length === 'normal' && minutes > 135) continue;
+    const overlap = genres.filter(g => wanted.includes(g)).length;
+    // Ruh hali seçildiyse ve türü biliniyorsa, hiç uymayan içerik önerilmez.
+    if (wanted.length > 0 && genres.length > 0 && overlap === 0) continue;
+    const bonus = genres.filter(g => COMPANY_BONUS[company].includes(g)).length;
+    scored.push({item, score: overlap * 3 + bonus + ratingOf(item) / 2 + random() * 2.5});
+  }
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map(s => s.item);
+}
+
+function Choices<T extends string>({
+  title,
+  options,
+  value,
+  onChange,
+}: {
+  title: string;
+  options: Array<{value: T; label: string}>;
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <VStack gap={2}>
+      <Heading level={3}>{title}</Heading>
+      <HStack gap={2} wrap="wrap">
+        {options.map(option => (
+          <Button
+            key={option.value}
+            label={option.label}
+            variant={option.value === value ? 'primary' : 'secondary'}
+            aria-pressed={option.value === value}
+            onClick={() => onChange(option.value)}
+          />
+        ))}
+      </HStack>
+    </VStack>
+  );
+}
+
+/** "Bugün ne izlesem?": üç soru, üç öneri. */
+export function WizardDialog({
+  catalog,
+  busyUrl,
+  onOpen,
+  onClose,
+}: {
+  catalog: MediaItem[];
+  busyUrl: string | null;
+  onOpen: (item: MediaItem) => void;
+  onClose: () => void;
+}) {
+  const [mood, setMood] = useState<Mood>('any');
+  const [length, setLength] = useState<Length>('normal');
+  const [company, setCompany] = useState<Company>('solo');
+  const [seed, setSeed] = useState(() => Date.now() % 2147483647);
+  // Türler ve süreler okundukça öneriler iyileşir.
+  const metaVersion = useMetaVersion();
+  const picks = useMemo(
+    () => pickFor(catalog, mood, length, company, seed),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [catalog, mood, length, company, seed, metaVersion],
+  );
+
+  return (
+    <Dialog isOpen width={860} maxHeight="92dvh" onOpenChange={open => !open && onClose()}>
+      <Layout
+        header={<DialogHeader title="Bugün ne izlesem?" onOpenChange={open => !open && onClose()} />}
+        content={
+          <LayoutContent>
+            <VStack gap={5}>
+              <Choices title="Nasıl bir şey olsun?" options={MOODS} value={mood} onChange={setMood} />
+              <Choices title="Ne kadar vaktin var?" options={LENGTHS} value={length} onChange={setLength} />
+              <Choices title="Kiminle izliyorsun?" options={COMPANIES} value={company} onChange={setCompany} />
+              <VStack gap={3}>
+                <Heading level={3}>Robotun önerisi</Heading>
+                {picks.length === 0 ? (
+                  <EmptyState
+                    isCompact
+                    title="Bu seçimlere uyan içerik bulunamadı"
+                    description="Ruh halini “Fark etmez” yapmayı ya da süreyi uzatmayı dene."
+                  />
+                ) : (
+                  <Grid columns={{minWidth: 220, max: 3}} gap={3}>
+                    {picks.map(item => (
+                      <BackdropCard key={item.url} item={item} isBusy={busyUrl === item.url} onOpen={onOpen} />
+                    ))}
+                  </Grid>
+                )}
+              </VStack>
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Başka öneriler" variant="secondary" onClick={() => setSeed(s => (s * 7 + 13) % 2147483647)} />
+              <Button label="Kapat" variant="ghost" onClick={onClose} />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+/* ───────────────────────── Yayın takvimi ───────────────────────── */
+
+interface Airing {
+  item: MediaItem;
+  season: number;
+  episode: number;
+  name: string;
+  airDate: string;
+}
+
+const MAX_SERIES = 40;
+
+/** Takip edilen dizilerin önümüzdeki bölümleri, günlere göre. */
+export function CalendarDialog({onOpen, onClose}: {onOpen: (item: MediaItem) => void; onClose: () => void}) {
+  const key = useTmdbKey();
+  const [airings, setAirings] = useState<Airing[] | null>(null);
+  const [total, setTotal] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const series = followedSeries().slice(0, MAX_SERIES);
+    setTotal(series.length);
+    if (!key || series.length === 0) {
+      setAirings([]);
+      return;
+    }
+    void Promise.all(
+      series.map(async item => {
+        try {
+          const ref = await resolveTmdbRef(item);
+          if (!ref || ref.type !== 'tv') return null;
+          const next = (await fetchDetails(ref)).nextEpisode;
+          return next?.airDate ? {item, season: next.season, episode: next.episode, name: next.name, airDate: next.airDate} : null;
+        } catch {
+          return null;
+        }
+      }),
+    ).then(list => {
+      if (cancelled) return;
+      setAirings(list.filter((a): a is Airing => a !== null).sort((a, b) => a.airDate.localeCompare(b.airDate)));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
+
+  const days = useMemo(() => {
+    const groups = new Map<string, Airing[]>();
+    for (const airing of airings ?? []) groups.set(airing.airDate, [...(groups.get(airing.airDate) ?? []), airing]);
+    return [...groups.entries()];
+  }, [airings]);
+  const today = new Date().toISOString().slice(0, 10);
+  const dayLabel = (date: string) => {
+    const diff = Math.round((new Date(`${date}T00:00:00`).getTime() - new Date(`${today}T00:00:00`).getTime()) / 86_400_000);
+    const weekday = new Date(`${date}T00:00:00`).toLocaleDateString('tr-TR', {weekday: 'long'});
+    const prefix = diff === 0 ? 'Bugün' : diff === 1 ? 'Yarın' : diff > 1 && diff < 7 ? weekday : null;
+    return [prefix, formatDate(date)].filter(Boolean).join(' • ');
+  };
+
+  return (
+    <Dialog isOpen width={620} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
+      <Layout
+        header={<DialogHeader title="Yayın takvimi" onOpenChange={open => !open && onClose()} />}
+        content={
+          <LayoutContent>
+            {airings === null ? (
+              <Center padding={8}>
+                <Spinner size="lg" label="Takip ettiğin dizilerin yayın tarihleri getiriliyor" />
+              </Center>
+            ) : !key ? (
+              <EmptyState
+                isCompact
+                title="TMDB anahtarı gerekli"
+                description="Yayın tarihleri TMDB’den gelir: Ayarlar → Görseller (TMDB)."
+              />
+            ) : total === 0 ? (
+              <EmptyState
+                isCompact
+                title="Takip edilen dizi yok"
+                description="Bir diziyi izlemeye başladığında kendiliğinden takibe alınır."
+              />
+            ) : days.length === 0 ? (
+              <EmptyState
+                isCompact
+                title="Yakında yayınlanacak bölüm yok"
+                description={`Takip ettiğin ${total} dizinin hiçbiri için duyurulmuş yeni bölüm bulunamadı.`}
+              />
+            ) : (
+              <VStack gap={5}>
+                {days.map(([date, list]) => (
+                  <VStack key={date} gap={2}>
+                    <Heading level={3}>{dayLabel(date)}</Heading>
+                    <List hasDividers density="compact">
+                      {list.map(airing => (
+                        <ListItem
+                          key={airing.item.url}
+                          label={airing.item.title}
+                          description={[`${airing.season}. Sezon ${airing.episode}. Bölüm`, airing.name].filter(Boolean).join(' • ')}
+                          onClick={() => onOpen(airing.item)}
+                        />
+                      ))}
+                    </List>
+                  </VStack>
+                ))}
+              </VStack>
+            )}
+          </LayoutContent>
+        }
+      />
+    </Dialog>
+  );
+}
+
+/* ───────────────────────── Yenilikler ───────────────────────── */
+
+const LAST_VERSION_KEY = 'ozgurceizle.lastVersion';
+
+interface LatestRelease {
+  version: string;
+  notes: string;
+  pageUrl: string;
+}
+
+/** Güncellemeden sonraki ilk açılışta o sürümün notlarını gösterir. */
+export function WhatsNew() {
+  const [release, setRelease] = useState<LatestRelease | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      let current: string;
+      try {
+        current = await getVersion();
+      } catch {
+        return;
+      }
+      let previous: string | null = null;
+      try {
+        previous = window.localStorage.getItem(LAST_VERSION_KEY);
+        window.localStorage.setItem(LAST_VERSION_KEY, current);
+      } catch {
+        return;
+      }
+      // İlk kurulumda gösterilecek "yenilik" yok.
+      if (!previous || previous === current) return;
+      try {
+        const latest = await invoke<LatestRelease>('latest_release');
+        if (cancelled || latest.version.replace(/^v/, '') !== current || !latest.notes.trim()) return;
+        setRelease(latest);
+      } catch {
+        /* çevrimdışı: notlar bir dahaki güncellemede */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!release) return null;
+  const close = () => setRelease(null);
+  return (
+    <Dialog isOpen width={600} maxHeight="88dvh" onOpenChange={open => !open && close()}>
+      <Layout
+        header={<DialogHeader title={`Yenilikler • ${release.version}`} onOpenChange={open => !open && close()} />}
+        content={
+          <LayoutContent>
+            <VStack gap={3}>
+              <ReleaseNotesView notes={release.notes} />
+              {release.pageUrl && (
+                <Text type="supporting">
+                  <Link href={release.pageUrl} isExternalLink target="_blank">
+                    Sürüm sayfası
+                  </Link>
+                </Text>
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack gap={2} hAlign="end">
+              <Button label="Tamam" variant="primary" onClick={close} />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+/* ───────────────────────── İndirilenler ───────────────────────── */
+
+const STORAGE_LIMIT_OPTIONS = [
+  {value: '0', label: 'Sınırsız'},
+  {value: '1024', label: '1 GB'},
+  {value: '2048', label: '2 GB'},
+  {value: '4096', label: '4 GB'},
+  {value: '8192', label: '8 GB'},
+  {value: '16384', label: '16 GB'},
+];
+
+function percentOf(item: DownloadItem): number {
+  const raw = item.progress <= 1 ? item.progress * 100 : item.progress;
+  return Math.max(0, Math.min(100, Math.round(raw)));
+}
+
+function downloadStatusLabel(item: DownloadItem): string {
+  switch (item.status) {
+    case 'queued':
+      return 'Sırada';
+    case 'downloading': {
+      const pct = percentOf(item);
+      const speed = item.speedBps && item.speedBps > 0 ? `${formatBytes(item.speedBps)}/sn` : null;
+      const eta = item.etaSec ? formatEta(item.etaSec) : null;
+      const bytesInfo =
+        item.totalBytes && item.totalBytes > 0
+          ? `${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}`
+          : formatBytes(item.bytesDownloaded);
+      return [
+        item.totalSegments > 0 ? `İndiriliyor • %${pct} (${item.completedSegments}/${item.totalSegments})` : `İndiriliyor • %${pct}`,
+        bytesInfo,
+        speed,
+        eta,
+      ]
+        .filter(Boolean)
+        .join(' • ');
+    }
+    case 'converting':
+      return "MP4'e dönüştürülüyor…";
+    case 'completed':
+      return 'Tamamlandı';
+    case 'cancelled':
+      return 'İptal edildi';
+    case 'failed':
+      return item.error ? `Hata: ${item.error}` : 'Başarısız';
+  }
+}
+
+/** IDM tarzı çoklu bağlantılı indirme yöneticisi. */
+export function DownloadsDialog({
+  onClose,
+  onPlay,
+  autoSaveIds = [],
+}: {
+  onClose: () => void;
+  onPlay?: (item: DownloadItem) => void;
+  autoSaveIds?: string[];
+}) {
+  const showToast = useToast();
+  const settings = useDownloadSettings();
+  const [items, setItems] = useState<DownloadItem[] | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const autoSavedRef = useRef(new Set<string>());
+  const supported = true;
+
+  const triggerSave = useCallback(
+    async (item: DownloadItem) => {
+      setSavingId(item.id);
+      try {
+        await saveDownloadToDevice(item.id, item.title);
+        showToast({body: `Dosya cihaza kaydedildi: ${item.title}`, uniqueID: `saved-${item.id}`});
+      } catch (err) {
+        const msg = errorText(err);
+        setError(msg);
+        showToast({body: `Cihaza kaydedilemedi: ${msg}`, type: 'error'});
+      } finally {
+        setSavingId(curr => (curr === item.id ? null : curr));
+      }
+    },
+    [showToast],
+  );
+
+  const refresh = useCallback(async () => {
+    try {
+      const list = await listDownloads();
+      setItems(list);
+      setError(null);
+    } catch (err) {
+      setError(errorText(err));
+      setItems(prev => prev ?? []);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const hasActive = useMemo(
+    () => Boolean(items?.some(i => i.status === 'queued' || i.status === 'downloading' || i.status === 'converting')),
+    [items],
+  );
+
+  useEffect(() => {
+    if (!hasActive) return undefined;
+    const timer = window.setInterval(() => void refresh(), 500);
+    return () => window.clearInterval(timer);
+  }, [hasActive, refresh]);
+
+  useEffect(() => {
+    if (!items || autoSaveIds.length === 0) return;
+    for (const item of items) {
+      if (item.status === 'completed' && autoSaveIds.includes(item.id) && !autoSavedRef.current.has(item.id)) {
+        autoSavedRef.current.add(item.id);
+        void triggerSave(item);
+      }
+    }
+  }, [items, autoSaveIds, triggerSave]);
+
+  const totalBytes = useMemo(
+    () => (items ?? []).reduce((sum, i) => sum + (Number.isFinite(i.bytesDownloaded) ? i.bytesDownloaded : 0), 0),
+    [items],
+  );
+
+  const handleAction = async (item: DownloadItem) => {
+    setBusyId(item.id);
+    setError(null);
+    try {
+      if (item.status === 'queued' || item.status === 'downloading') {
+        await cancelDownload(item.id);
+      } else {
+        await deleteDownload(item.id);
+      }
+      await refresh();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Dialog isOpen width={720} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
+      <Layout
+        header={<DialogHeader title="IDM Hızlı İndirme Yöneticisi" onOpenChange={open => !open && onClose()} />}
+        content={
+          <LayoutContent>
+            <VStack gap={4}>
+              <VStack gap={3}>
+                <Heading level={3}>İndirme ayarları</Heading>
+                <Selector
+                  label="Depolama sınırı"
+                  description="Yeni çevrimdışı indirmeler için toplam disk üst sınırı."
+                  options={STORAGE_LIMIT_OPTIONS}
+                  value={String(settings.maxMb)}
+                  onChange={v => updateDownloadSettings({maxMb: Number(v ?? '4096') || 0})}
+                />
+                <Switch
+                  label="İzlendikten sonra otomatik sil"
+                  description="İndirilen içerik izlenip bitince depolama alanı açmak için işaretlenir."
+                  value={settings.deleteAfterWatch}
+                  onChange={v => updateDownloadSettings({deleteAfterWatch: v})}
+                />
+              </VStack>
+              <Divider />
+              <HStack gap={2} vAlign="center">
+                <StackItem size="fill">
+                  <HStack gap={2} vAlign="center">
+                    <Heading level={3}>İndirme Kuyruğu</Heading>
+                    {items && items.length > 0 && <Token label={`${items.length} dosya • ${formatBytes(totalBytes)}`} size="sm" />}
+                  </HStack>
+                </StackItem>
+                <Button label="Yenile" variant="ghost" size="sm" onClick={() => void refresh()} />
+              </HStack>
+              {error && <Banner status="error" title="İndirme hatası" description={error} collapsible={false} />}
+              {!supported ? (
+                <EmptyState
+                  isCompact
+                  title="Masaüstü uygulaması gerekli"
+                  description="Çevrimdışı indirme özelliği yalnızca masaüstü uygulamasında çalışır."
+                />
+              ) : items === null ? (
+                <Center padding={6}>
+                  <Spinner size="md" label="İndirilenler yükleniyor" />
+                </Center>
+              ) : items.length === 0 ? (
+                <EmptyState
+                  isCompact
+                  title="Henüz indirilen içerik yok"
+                  description="Herhangi bir film veya bölümde “Hızlı İndir” düğmesine basarak kaynak, kalite ve IDM bağlantı sayısını seçip indirebilirsin."
+                />
+              ) : (
+                <List hasDividers>
+                  {items.map(item => {
+                    const active = item.status === 'queued' || item.status === 'downloading' || item.status === 'converting';
+                    const pct = percentOf(item);
+                    const fileType = item.filePath.toLowerCase().endsWith('.mp4')
+                      ? 'MP4'
+                      : item.filePath.toLowerCase().endsWith('.m4v')
+                        ? 'M4V'
+                        : item.filePath
+                          ? 'TS'
+                          : null;
+                    const extras =
+                      item.status === 'completed'
+                        ? [
+                            fileType,
+                            item.quality,
+                            item.totalBytes && item.totalBytes > 0
+                              ? formatBytes(item.totalBytes)
+                              : formatBytes(item.bytesDownloaded),
+                            (item.audioLabels?.length ?? 0) > 1 ? `${item.audioLabels!.length} ses` : null,
+                            (item.subtitles?.length ?? 0) > 0 ? `${item.subtitles!.length} altyazı` : null,
+                          ]
+                        : [item.quality, item.connections ? `${item.connections}x IDM` : null];
+
+                    return (
+                      <ListItem
+                        key={item.id}
+                        align="start"
+                        label={
+                          <HStack gap={2} vAlign="center" wrap="wrap">
+                            <Text weight="semibold">{item.title}</Text>
+                            {item.connections && item.connections > 1 && (
+                              <Token label={`${item.connections}x Bağlantı`} size="sm" color="blue" />
+                            )}
+                            {item.status === 'completed' && <Token label="Hazır" size="sm" color="green" />}
+                          </HStack>
+                        }
+                        description={
+                          <VStack gap={2} className="w-full pt-1">
+                            <Text type="supporting" color="secondary">
+                              {[downloadStatusLabel(item), ...extras, item.note].filter(Boolean).join(' • ')}
+                            </Text>
+                            {active && <ProgressBar label={item.title} isLabelHidden value={pct} max={100} />}
+                            {active && item.chunkProgress && item.chunkProgress.length > 1 && (
+                              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 w-full pt-0.5">
+                                {item.chunkProgress.map((cp, idx) => (
+                                  <ProgressBar
+                                    key={idx}
+                                    label={`Parça ${idx + 1}`}
+                                    isLabelHidden
+                                    value={Math.max(0, Math.min(100, Math.round(cp * 100)))}
+                                    max={100}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </VStack>
+                        }
+                        endContent={
+                          <HStack gap={1} vAlign="center">
+                            {item.status === 'completed' && onPlay && (
+                              <Button
+                                label="Oynat"
+                                variant="primary"
+                                size="sm"
+                                icon={<Icon icon={Play} />}
+                                onClick={() => onPlay(item)}
+                              />
+                            )}
+                            {item.status === 'completed' && (
+                              <Button
+                                label="Cihaza Kaydet"
+                                variant="secondary"
+                                size="sm"
+                                isLoading={savingId === item.id}
+                                icon={<Icon icon={DownloadSimple} />}
+                                onClick={() => void triggerSave(item)}
+                              />
+                            )}
+                            <Button
+                              label={active ? 'İptal et' : 'Sil'}
+                              variant={active ? 'secondary' : 'ghost'}
+                              size="sm"
+                              isLoading={busyId === item.id}
+                              onClick={() => void handleAction(item)}
+                            />
+                          </HStack>
+                        }
+                      />
+                    );
+                  })}
+                </List>
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack hAlign="end">
+              <Button label="Kapat" variant="secondary" onClick={onClose} />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}
+
+/* ──────────── Telefon Kumandası ──────────── */
+
+/** Aynı Wi-Fi ağındaki telefondan uzaktan kumanda sunucusu. */
+export function RemoteControlDialog({onClose}: {onClose: () => void}) {
+  const [info, setInfo] = useState<RemoteInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const supported = true;
+
+  useEffect(() => {
+    let cancelled = false;
+    void remoteStatus()
+      .then(status => {
+        if (!cancelled) setInfo(status);
+      })
+      .catch(err => {
+        if (!cancelled) setError(errorText(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleStart = async () => {
+    setBusy(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const started = await remoteStart();
+      setInfo(started);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusy(true);
+    setError(null);
+    setCopied(false);
+    try {
+      await remoteStop();
+      setInfo({running: false, url: '', address: '', pin: '', port: 0});
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyUrl = async () => {
+    if (!info?.url) return;
+    try {
+      await navigator.clipboard.writeText(info.url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <Dialog isOpen width={560} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
+      <Layout
+        header={<DialogHeader title="Telefon Kumandası" onOpenChange={open => !open && onClose()} />}
+        content={
+          <LayoutContent>
+            <VStack gap={4}>
+              <Text color="secondary">
+                Aynı Wi-Fi ağındaki telefonundan oynatıcıyı yönet, ses ve arama gönder.
+              </Text>
+              {error && <Banner status="error" title="Bağlantı hatası" description={error} collapsible={false} />}
+              {!supported ? (
+                <EmptyState
+                  isCompact
+                  title="Masaüstü uygulaması gerekli"
+                  description="Yerel ağ kumanda sunucusu yalnızca masaüstü / uygulama sürümünde başlatılabilir."
+                />
+              ) : info === null ? (
+                <Center padding={6}>
+                  <Spinner size="md" label="Sunucu durumu kontrol ediliyor" />
+                </Center>
+              ) : info.running ? (
+                <VStack gap={3}>
+                  <Banner
+                    status="success"
+                    title="LAN sunucusu aktif"
+                    description="Telefonunun tarayıcısında aşağıdaki adresi açıp 6 haneli PIN kodunu gir."
+                    collapsible={false}
+                  />
+                  <VStack gap={2}>
+                    <Text type="supporting" color="secondary">
+                      Adres
+                    </Text>
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Token label={info.url} />
+                      <Button label={copied ? 'Kopyalandı' : 'Adresi kopyala'} variant="secondary" size="sm" onClick={() => void copyUrl()} />
+                    </HStack>
+                  </VStack>
+                  <VStack gap={2}>
+                    <Text type="supporting" color="secondary">
+                      PIN Kodu
+                    </Text>
+                    <HStack gap={2} vAlign="center">
+                      <Heading level={2}>{info.pin}</Heading>
+                      {info.port > 0 && <Token label={`Port ${info.port}`} size="sm" />}
+                    </HStack>
+                  </VStack>
+                  <HStack gap={2}>
+                    <Button label="Sunucuyu durdur" variant="secondary" isLoading={busy} onClick={() => void handleStop()} />
+                  </HStack>
+                </VStack>
+              ) : (
+                <HStack gap={2}>
+                  <Button label="Sunucuyu başlat" variant="primary" isLoading={busy} onClick={() => void handleStart()} />
+                </HStack>
+              )}
+            </VStack>
+          </LayoutContent>
+        }
+        footer={
+          <LayoutFooter>
+            <HStack hAlign="end">
+              <Button label="Kapat" variant="secondary" onClick={onClose} />
+            </HStack>
+          </LayoutFooter>
+        }
+      />
+    </Dialog>
+  );
+}

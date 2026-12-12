@@ -1,0 +1,513 @@
+import {Fragment, useEffect, useMemo, useRef, useState} from 'react';
+import type {ReactNode, RefObject} from 'react';
+import {Card} from '@astryxdesign/core/Card';
+import {Carousel} from '@astryxdesign/core/Carousel';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Stack';
+import {Heading} from '@astryxdesign/core/Text';
+import {Button} from '@astryxdesign/core/Button';
+
+import type {MediaItem} from './api';
+import {BackdropCard, MediaGrid, Top10Card} from './MediaGrid';
+import {HoverPreviewProvider} from './HoverPreview';
+import {useBillboardShell} from './billboard';
+import {FeaturedHero} from './FeaturedHero';
+import {ratingOf, seededShuffle, todaySeed, yearOf} from './robot';
+import {continueEpisode, forgetEntry, historyKey, remainingLabel, useContinueWatching, useFinishedEntries} from './history';
+import {listItems, removeFromList, useLists} from './lists';
+import {genresOf, metaOf, useGenreGroups, useMetaVersion} from './meta';
+import {isLocal} from './local';
+import cardStyles from './card.module.css';
+import {useTmdbLookupVersion} from './artwork';
+import {useSettings} from './settings';
+import {useNewEpisodeSeries} from './follow';
+import {useForYou} from './tastes';
+import {YOUTUBE_PROVIDER} from './youtube';
+
+const RAIL_SIZE = 16;
+
+export interface Rail {
+  id: string;
+  title: string;
+  subtitle: string;
+  items: MediaItem[];
+  /** Sidebar section the "Tümü" button jumps to. */
+  target?: RailTarget;
+  /** Per-card caption by item URL (replaces the year/type line). */
+  captions?: Record<string, string>;
+  /** "Devam et": kalınan bölüm (kartta o bölümün görseli gösterilir). */
+  episodes?: Record<string, {season: number; episode: number}>;
+  /** Kişisel şeritlerde "Düzenle" ile kartın altında "Kaldır" çıkar. */
+  onRemove?: (item: MediaItem) => void;
+  removeLabel?: string;
+}
+
+/** Followed series that got new episodes since the user last opened them. */
+export function useNewEpisodesRail(catalog: MediaItem[]): Rail | null {
+  const series = useNewEpisodeSeries(catalog);
+  return useMemo(() => {
+    if (series.length === 0) return null;
+    const captions: Record<string, string> = {};
+    for (const s of series) {
+      const last = s.latest ? ` • son: ${s.latest.season}x${String(s.latest.episode).padStart(2, '0')}` : '';
+      captions[s.item.url] = `${s.count} yeni bölüm${last}`;
+    }
+    return {
+      id: 'new-episodes',
+      title: 'Yeni bölümler',
+      subtitle: 'İzlediğin dizilere yeni bölüm geldi',
+      items: series.map(s => s.item),
+      captions,
+    };
+  }, [series]);
+}
+
+/** One rail per genre with enough titles (filled in as the background crawl reads pages). */
+export function useGenreRails(catalog: MediaItem[]): Rail[] {
+  const groups = useGenreGroups(catalog);
+  return useMemo(
+    () =>
+      groups
+        .slice()
+        .sort((a, b) => b.items.length - a.items.length)
+        .slice(0, 10)
+        .map(g => ({
+          id: `genre-${g.genre}`,
+          title: g.genre,
+          subtitle: `${g.items.length} içerik`,
+          items: seededShuffle(g.items, todaySeed()).slice(0, RAIL_SIZE),
+        })),
+    [groups],
+  );
+}
+
+/** "Devam et" rail from the watch history; null when there is nothing to resume. */
+export function useContinueRail(catalog: MediaItem[]): Rail | null {
+  const entries = useContinueWatching(catalog);
+  return useMemo(() => {
+    if (entries.length === 0) return null;
+    const captions: Record<string, string> = {};
+    const episodes: Record<string, {season: number; episode: number}> = {};
+    for (const entry of entries) {
+      const next = continueEpisode(entry);
+      if (next) episodes[entry.item.url] = {season: next.episode.season, episode: next.episode.episode};
+      const progress = next ? next.progress : entry;
+      const left = progress && !progress.finished ? remainingLabel(progress) : null;
+      const episode = next ? `${next.episode.season}x${String(next.episode.episode).padStart(2, '0')}` : null;
+      captions[entry.item.url] =
+        next && !left ? `Sıradaki: ${episode}` : [episode, left].filter(Boolean).join(' • ') || 'Devam et';
+    }
+    return {
+      id: 'continue',
+      title: 'Kaldığın yerden devam et',
+      subtitle: `${entries.length} yarım kalan içerik`,
+      items: entries.slice(0, RAIL_SIZE).map(e => e.item),
+      captions,
+      episodes,
+      onRemove: (item: MediaItem) => forgetEntry(historyKey(item)),
+      removeLabel: 'Listeden kaldır',
+    };
+  }, [entries]);
+}
+
+interface DiscoverProps {
+  /** Content robot shown inline (narrow screens / TV) after the first rail. */
+  robot?: ReactNode;
+  items: MediaItem[];
+  isLoading: boolean;
+  busyUrl: string | null;
+  onOpen: (item: MediaItem) => void;
+  /** Vitrindeki Oynat düğmesi; verilmezse onOpen. */
+  onPlay?: (item: MediaItem) => void;
+  onRetry: () => void;
+  onShowAll: (target: RailTarget) => void;
+}
+
+const AWARD_PATTERN = /\b(oscar|akademi ödül|altın palmiye|palme d'or|cannes|emmy|bafta|altın küre|golden globe|venedik|berlinale|ödüllü|award)\b/i;
+
+function isAwardedOrMasterpiece(item: MediaItem): boolean {
+  const score = ratingOf(item);
+  if (score >= 8) return true;
+  if (score < 7.5) return false;
+  const text = `${item.description ?? ''} ${metaOf(item)?.description ?? ''}`;
+  return AWARD_PATTERN.test(text);
+}
+
+const ARCHIVE_PROVIDER_PATTERN = /\b(nasa|belgesel|archive|legal)\b/i;
+
+export function isArchiveItem(item: MediaItem): boolean {
+  return ARCHIVE_PROVIDER_PATTERN.test(`${item.providerId} ${item.providerName} ${item.url}`);
+}
+
+/**
+ * Vitrine ve "popüler" şeridine girmeyen yan kataloglar: arşiv klipleri ve resmî YouTube
+ * kanalları. YouTube filmleri arşiv sayılmaz; Filmler bölümünde kalır.
+ */
+function isSideCatalogItem(item: MediaItem): boolean {
+  return isArchiveItem(item) || item.providerId === YOUTUBE_PROVIDER;
+}
+
+export type RailTarget = 'movie' | 'series' | 'anime';
+
+const ANIME_PROVIDERS = new Set(['tranimeizle', 'anizm', 'animeizle']);
+
+/** Anime: from an anime site, or tagged so by its metadata. */
+export function isAnime(item: MediaItem): boolean {
+  if (ANIME_PROVIDERS.has(item.providerId)) return true;
+  if (item.alternateMatches.some(m => ANIME_PROVIDERS.has(m.providerId))) return true;
+  return genresOf(item).some(g => /^anime$/i.test(g));
+}
+
+/** Found only on anime sites: kept to the Anime section, out of the general rails. */
+export function isAnimeOnly(item: MediaItem): boolean {
+  return ANIME_PROVIDERS.has(item.providerId) && item.alternateMatches.every(m => ANIME_PROVIDERS.has(m.providerId));
+}
+
+export function isDocumentaryOrArchive(item: MediaItem): boolean {
+  if (isArchiveItem(item)) return true;
+  const genres = genresOf(item);
+  return genres.some(g => /belgesel|documentary/i.test(g));
+}
+
+function popularityScore(item: MediaItem, currentYear: number): number {
+  let score = isSideCatalogItem(item) ? 0 : 1000;
+  const altCount = item.alternateMatches?.length ?? 0;
+  if (altCount > 0) score += altCount * 160;
+  const rating = ratingOf(item);
+  if (rating > 0) score += rating * 18;
+  const year = yearOf(item);
+  if (year >= currentYear - 1) score += 80;
+  else if (year >= currentYear - 3) score += 45;
+  if (item.poster) score += 40;
+  if (item.description) score += 15;
+  return score;
+}
+
+/** Curated rails built from the merged popular catalog (shared with the TV layout). */
+export function buildRails(items: MediaItem[]): Rail[] {
+  {
+    const currentYear = new Date().getFullYear();
+    const general = items.filter(i => !isAnimeOnly(i));
+    const mainCatalog = general.some(i => !isSideCatalogItem(i)) ? general.filter(i => !isSideCatalogItem(i)) : general;
+    const anime = items.filter(isAnime);
+    const popularSorted = mainCatalog
+      .slice()
+      .sort((a, b) => popularityScore(b, currentYear) - popularityScore(a, currentYear));
+    const movies = mainCatalog.filter(i => i.mediaType === 'movie');
+    const series = mainCatalog.filter(i => i.mediaType === 'series');
+    const list: Rail[] = [
+      {
+        id: 'popular',
+        title: 'Popüler içerikler',
+        subtitle: 'En çok izlenen ve öne çıkan film ve diziler',
+        items: popularSorted.slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'recommended-movies',
+        title: 'Tavsiye Edilen Filmler',
+        subtitle: 'HDFilmCehennemi.nl ve yüksek puanlı sinema önerileri',
+        items: movies
+          .filter(i => i.providerId === 'hdfilmcehennemi' || i.recommended || ratingOf(i) >= 7.2)
+          .sort(
+            (a, b) =>
+              Number(b.providerId === 'hdfilmcehennemi' && Boolean(b.recommended)) -
+                Number(a.providerId === 'hdfilmcehennemi' && Boolean(a.recommended)) ||
+              Number(b.providerId === 'hdfilmcehennemi') - Number(a.providerId === 'hdfilmcehennemi') ||
+              Number(a.providerId === 'blender') - Number(b.providerId === 'blender') ||
+              Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)) ||
+              ratingOf(b) - ratingOf(a),
+          )
+          .slice(0, RAIL_SIZE),
+        target: 'movie',
+      },
+      {
+        id: 'latest-uploads',
+        title: 'Son Yüklenenler',
+        subtitle: 'Sitelere en son eklenen film ve diziler',
+        items: mainCatalog
+          .slice()
+          .sort((a, b) => (b.addedDate ?? '').localeCompare(a.addedDate ?? ''))
+          .slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'pick',
+        title: 'Robotun bugünkü seçimi',
+        subtitle: 'Her gün yenilenen karışık seçki',
+        items: seededShuffle(mainCatalog, todaySeed()).slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'new',
+        title: 'Yeni çıkanlar',
+        subtitle: `${currentYear - 1}–${currentYear} yapımları`,
+        items: mainCatalog.filter(i => yearOf(i) >= currentYear - 1).slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'top',
+        title: 'Yüksek puanlılar',
+        subtitle: 'IMDb puanı 7 ve üzeri',
+        items: mainCatalog.filter(i => ratingOf(i) >= 7).sort((a, b) => ratingOf(b) - ratingOf(a)).slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'multi',
+        title: 'Dublaj ve altyazı seçenekli',
+        subtitle: 'Birden çok kaynakta bulunanlar',
+        items: items
+          .filter(i => i.alternateMatches.length > 0)
+          .sort((a, b) => b.alternateMatches.length - a.alternateMatches.length)
+          .slice(0, RAIL_SIZE),
+      },
+      {id: 'series', title: 'Popüler diziler', subtitle: `${series.length} dizi`, items: series.slice(0, RAIL_SIZE), target: 'series'},
+      {id: 'movies', title: 'Popüler filmler', subtitle: `${movies.length} film`, items: movies.slice(0, RAIL_SIZE), target: 'movie'},
+      {id: 'anime', title: 'Anime', subtitle: 'Türkçe altyazılı anime', items: anime.slice(0, RAIL_SIZE), target: 'anime'},
+      // Hazır listeler: puan, ödül, yıl ve (sitelerin sayfalarından okunan) süreye göre.
+      {
+        id: 'masterpieces',
+        title: 'Ödüllü & Başyapıtlar',
+        subtitle: 'IMDb 8+ ve ödüllü seçkiler, en yüksekten',
+        items: items
+          .filter(isAwardedOrMasterpiece)
+          .sort((a, b) => ratingOf(b) - ratingOf(a))
+          .slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'classics',
+        title: 'Klasikler',
+        subtitle: '1990 öncesinin sevilen yapımları',
+        items: items
+          .filter(i => yearOf(i) > 0 && yearOf(i) < 1990 && ratingOf(i) >= 7)
+          .sort((a, b) => ratingOf(b) - ratingOf(a))
+          .slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'local',
+        title: 'Türk sineması ve dizileri',
+        subtitle: 'Yerli yapımlar, puanı en yüksekten',
+        items: items
+          .filter(i => isLocal(i) && ratingOf(i) >= 6)
+          .sort((a, b) => ratingOf(b) - ratingOf(a))
+          .slice(0, RAIL_SIZE),
+      },
+      {
+        id: 'short',
+        title: 'Kısa filmler',
+        subtitle: '90 dakikanın altında',
+        items: movies
+          .filter(i => {
+            const minutes = metaOf(i)?.durationMin ?? null;
+            return minutes !== null && minutes > 0 && minutes <= 90;
+          })
+          .sort((a, b) => ratingOf(b) - ratingOf(a))
+          .slice(0, RAIL_SIZE),
+      },
+    ];
+    // Hazır listeler en az birkaç içerik bulunca gösterilir.
+    const curated = new Set(['masterpieces', 'classics', 'local', 'short']);
+    return list.filter(r => r.items.length >= (curated.has(r.id) ? 4 : 1));
+  }
+}
+
+export function Discover({robot, items, isLoading, busyUrl, onOpen, onPlay, onRetry, onShowAll}: DiscoverProps) {
+  const continueRail = useContinueRail(items);
+  const newEpisodesRail = useNewEpisodesRail(items);
+  const [railsRef, CARD_WIDTH] = useRowCardWidth();
+  // Süreler okundukça "Kısa filmler" dolar.
+  const metaVersion = useMetaVersion();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // Yerli bilgisi TMDB'den de gelir; eşleşmeler tamamlandıkça şerit dolar.
+  const lookupVersion = useTmdbLookupVersion();
+  const catalogRails = useMemo(() => buildRails(items), [items, metaVersion, lookupVersion]);
+  // The user's own lists right under "Devam et": on a phone the sidebar with
+  // "Listelerim" sits behind the menu button, so they would be easy to miss.
+  const lists = useLists();
+  const listRails = useMemo<Rail[]>(
+    () =>
+      lists
+        .filter(l => l.entries.length > 0)
+        .map(l => ({
+          id: `list-${l.id}`,
+          title: l.name,
+          subtitle: `Listen • ${l.entries.length} içerik`,
+          items: listItems(l, items).slice(0, RAIL_SIZE),
+          onRemove: (item: MediaItem) => removeFromList(l.id, item),
+          removeLabel: 'Listeden çıkar',
+        })),
+    [lists, items],
+  );
+  const genreRails = useGenreRails(items);
+  const finished = useFinishedEntries(RAIL_SIZE);
+  const watchedRail = useMemo<Rail | null>(
+    () =>
+      finished.length > 0
+        ? {
+            id: 'watched',
+            title: 'İzlediklerin',
+            subtitle: `Son izlenen ${finished.length} içerik`,
+            items: finished.map(e => e.item),
+            onRemove: (item: MediaItem) => forgetEntry(historyKey(item)),
+            removeLabel: 'Geçmişten sil',
+          }
+        : null,
+    [finished],
+  );
+  const [editing, setEditing] = useState<string | null>(null);
+  const forYou = useForYou(items, RAIL_SIZE);
+  const forYouRail = useMemo<Rail | null>(
+    () =>
+      forYou.length >= 4
+        ? {id: 'for-you', title: 'Sana özel', subtitle: 'İzlediklerine ve beğendiklerine göre', items: forYou}
+        : null,
+    [forYou],
+  );
+  const rails = useMemo(
+    () => [
+      ...(newEpisodesRail ? [newEpisodesRail] : []),
+      ...(continueRail ? [continueRail] : []),
+      ...(forYouRail ? [forYouRail] : []),
+      ...listRails,
+      ...catalogRails,
+      ...genreRails,
+      ...(watchedRail ? [watchedRail] : []),
+    ],
+    [newEpisodesRail, continueRail, forYouRail, listRails, catalogRails, genreRails, watchedRail],
+  );
+  // Robot, kişisel şeritlerden sonraki üçüncü katalog şeridinin altında.
+  const robotAfter = Math.min(
+    (newEpisodesRail ? 1 : 0) + (continueRail ? 1 : 0) + (forYouRail ? 1 : 0) + listRails.length + 2,
+    rails.length - 1,
+  );
+  // Vitrin: popüler film ve dizilerden (NASA/arşiv klipleri hariç) afişi olan en popüler 12'den gün boyu sabit seçim.
+  const featured = useMemo(() => {
+    const popular = catalogRails.find(r => r.id === 'popular')?.items ?? items;
+    const candidates = popular.filter(i => i.poster && !isSideCatalogItem(i));
+    const pool = candidates.length > 0 ? candidates : popular.filter(i => i.poster);
+    if (pool.length === 0) return null;
+    const top = pool.slice(0, 12);
+    return top[todaySeed() % top.length] ?? top[0] ?? null;
+  }, [catalogRails, items]);
+
+  // İlk 10: popüler rafın ilk on içeriği, büyük sıra numaralarıyla.
+  const top10 = useMemo(() => {
+    const popular = catalogRails.find(r => r.id === 'popular')?.items ?? [];
+    return popular.filter(i => i.poster && !isSideCatalogItem(i)).slice(0, 10);
+  }, [catalogRails]);
+  // İlk 10, kişisel raflardan ("Devam et", "Sana özel"…) hemen sonra.
+  const top10After = (newEpisodesRail ? 1 : 0) + (continueRail ? 1 : 0) + (forYouRail ? 1 : 0) - 1;
+  const play = onPlay ?? onOpen;
+  useBillboardShell(Boolean(featured) && !isLoading && items.length > 0);
+
+  if (isLoading || items.length === 0) {
+    return <MediaGrid items={items} isLoading={isLoading} busyUrl={busyUrl} query="" onOpen={onOpen} onRetry={onRetry} />;
+  }
+
+  const top10Rail = top10.length >= 5 && (
+    <div className={`${cardStyles.rail} ${cardStyles.top10Rail}`}>
+      <VStack gap={2}>
+        <Heading level={3}>Bugün en popüler 10 içerik</Heading>
+        <Carousel gap={1.5} aria-label="Bugün en popüler 10 içerik">
+          {top10.map((item, i) => (
+            <Top10Card key={item.url} item={item} rank={i + 1} width={CARD_WIDTH} onOpen={onOpen} />
+          ))}
+        </Carousel>
+      </VStack>
+    </div>
+  );
+
+  return (
+    <HoverPreviewProvider onPlay={play} onOpen={onOpen}>
+    {featured && <FeaturedHero item={featured} isBusy={busyUrl === featured.url} onOpen={play} onInfo={onOpen} />}
+    <div ref={railsRef} className={featured ? cardStyles.overHero : undefined}>
+    <VStack gap={8}>
+      {top10After < 0 && top10Rail}
+      {rails.map((rail, index) => (
+        <Fragment key={rail.id}>
+        {/* Ekran dışındaki raflar çizilmez (content-visibility): kaydırma hafifler. */}
+        <div className={cardStyles.rail}>
+        <VStack gap={2}>
+          <HStack gap={3} vAlign="end">
+            <StackItem size="fill">
+              {/* v2: akış platformlarındaki gibi raf başlığı tek başına, açıklamasız. */}
+              <Heading level={3}>{rail.title}</Heading>
+            </StackItem>
+            {rail.onRemove && (
+              <Button
+                label={editing === rail.id ? 'Bitti' : 'Düzenle'}
+                variant={editing === rail.id ? 'primary' : 'ghost'}
+                size="sm"
+                onClick={() => setEditing(editing === rail.id ? null : rail.id)}
+              />
+            )}
+            {rail.target && (
+              <Button label="Tümüne göz at" variant="ghost" size="sm" onClick={() => onShowAll(rail.target as RailTarget)} />
+            )}
+          </HStack>
+          <Carousel gap={1.5} aria-label={rail.title}>
+            {rail.items.map(item =>
+              editing === rail.id && rail.onRemove ? (
+                <VStack key={item.url} gap={2} width={CARD_WIDTH}>
+                  <BackdropCard
+                    item={item}
+                    width={CARD_WIDTH}
+                    isBusy={busyUrl === item.url}
+                    onOpen={onOpen}
+                    caption={rail.captions?.[item.url]}
+                    episode={rail.episodes?.[item.url]}
+                  />
+                  <Button
+                    label={rail.removeLabel ?? 'Kaldır'}
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => rail.onRemove?.(item)}
+                  />
+                </VStack>
+              ) : (
+                <BackdropCard
+                  key={item.url}
+                  item={item}
+                  width={CARD_WIDTH}
+                  isBusy={busyUrl === item.url}
+                  onOpen={onOpen}
+                  caption={rail.captions?.[item.url]}
+                  episode={rail.episodes?.[item.url]}
+                  isBare
+                />
+              ),
+            )}
+          </Carousel>
+        </VStack>
+        </div>
+        {index === top10After && top10Rail}
+        {index === robotAfter && robot && (
+          <Card padding={0} height={560}>
+            {robot}
+          </Card>
+        )}
+        </Fragment>
+      ))}
+    </VStack>
+    </div>
+    </HoverPreviewProvider>
+  );
+}
+
+/**
+ * Raf kartı genişliği: akış platformlarındaki gibi ekran genişliğine göre
+ * 6 / 5 / 4 / 3 / 2 kart sığar, bir sonrakinin ucu görünür. Ayarlardaki kart
+ * boyu bir kart azaltır ya da artırır.
+ */
+function useRowCardWidth(): [RefObject<HTMLDivElement | null>, number] {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const {density} = useSettings();
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry?.contentRect.width ?? 0)));
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
+  const base = width >= 1280 ? 6 : width >= 1000 ? 5 : width >= 760 ? 4 : width >= 480 ? 3 : 2;
+  const count = Math.max(2, base + (density === 'compact' ? 1 : density === 'roomy' ? -1 : 0));
+  const gap = 6;
+  const peek = 0.22;
+  const cardWidth = width > 0 ? Math.floor((width - gap * count) / (count + peek)) : 300;
+  return [ref, cardWidth];
+}

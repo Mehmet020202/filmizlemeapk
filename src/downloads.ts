@@ -1,0 +1,226 @@
+/**
+ * IDM tarzı çoklu bağlantılı çevrimdışı indirmeler ve cihaza kaydetme köprüsü.
+ */
+import {useSyncExternalStore} from 'react';
+import {invoke} from '@tauri-apps/api/core';
+
+const SETTINGS_KEY = 'ozgurceizle.downloads.settings.v1';
+
+export interface DownloadItem {
+  id: string;
+  title: string;
+  kind: 'offline' | 'recording';
+  status: 'queued' | 'downloading' | 'converting' | 'completed' | 'cancelled' | 'failed';
+  filePath: string;
+  subtitlePath?: string | null;
+  bytesDownloaded: number;
+  totalBytes?: number | null;
+  totalSegments: number;
+  completedSegments: number;
+  connections?: number;
+  chunkProgress?: number[];
+  progress: number;
+  deleteAfterWatch: boolean;
+  error?: string | null;
+  createdAt: number;
+  subtitles?: Array<{path: string; label: string; language: string}>;
+  audioLabels?: string[];
+  quality?: string | null;
+  note?: string | null;
+  /** İndirme hızı (bayt/sn), indirilirken. */
+  speedBps?: number;
+  /** Tahmini kalan süre (sn), indirilirken. */
+  etaSec?: number | null;
+}
+
+export function formatEta(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return `${Math.round(sec)} sn kaldı`;
+  const m = Math.round(sec / 60);
+  return m < 60 ? `~${m} dk kaldı` : `~${Math.floor(m / 60)} sa ${m % 60} dk kaldı`;
+}
+
+export interface DownloadVariant {
+  url: string;
+  label: string;
+  height?: number | null;
+  bandwidth: number;
+}
+
+export interface DownloadTrack {
+  url: string;
+  name: string;
+  language: string;
+  isDefault: boolean;
+}
+
+export interface DownloadOptions {
+  /** "hls": kalite / ses / altyazı seçilebilir; "file": doğrudan video. */
+  kind: 'hls' | 'file';
+  sizeBytes?: number | null;
+  acceptRanges?: boolean;
+  variants: DownloadVariant[];
+  audio: DownloadTrack[];
+  subtitles: DownloadTrack[];
+}
+
+export interface DownloadChoice {
+  variantUrl?: string;
+  referer?: string;
+  quality?: string;
+  connections?: number;
+  saveToDevice?: boolean;
+  audio: Array<{url: string; name: string; language: string}>;
+  subtitles: Array<{url: string; name: string; language: string}>;
+}
+
+export async function getDownloadOptions(url: string, referer?: string): Promise<DownloadOptions> {
+  return invoke<DownloadOptions>('download_options', {url, referer: referer || undefined});
+}
+
+export interface OfflinePlayback {
+  videoUrl: string;
+  subtitles: Array<{url: string; label: string; language: string}>;
+}
+
+/** İndirilmiş dosyayı yerel vekil üzerinden (Range destekli) oynatmak için adresler. */
+export async function playDownload(id: string): Promise<OfflinePlayback> {
+  return invoke<OfflinePlayback>('download_play', {id});
+}
+
+export interface DownloadSettings {
+  maxMb: number;
+  deleteAfterWatch: boolean;
+}
+
+const DEFAULTS: DownloadSettings = {
+  maxMb: 4096,
+  deleteAfterWatch: false,
+};
+
+function readSettings(): DownloadSettings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULTS;
+    const parsed = JSON.parse(raw) as Partial<DownloadSettings>;
+    const maxMb =
+      typeof parsed.maxMb === 'number' && Number.isFinite(parsed.maxMb) && parsed.maxMb >= 0
+        ? Math.round(parsed.maxMb)
+        : DEFAULTS.maxMb;
+    const deleteAfterWatch =
+      typeof parsed.deleteAfterWatch === 'boolean' ? parsed.deleteAfterWatch : DEFAULTS.deleteAfterWatch;
+    return {maxMb, deleteAfterWatch};
+  } catch {
+    return DEFAULTS;
+  }
+}
+
+let currentSettings: DownloadSettings = typeof window !== 'undefined' ? readSettings() : DEFAULTS;
+const listeners = new Set<() => void>();
+
+export function getDownloadSettings(): DownloadSettings {
+  return currentSettings;
+}
+
+export function updateDownloadSettings(patch: Partial<DownloadSettings>) {
+  const next: DownloadSettings = {
+    maxMb:
+      patch.maxMb !== undefined && Number.isFinite(patch.maxMb) && patch.maxMb >= 0
+        ? Math.round(patch.maxMb)
+        : currentSettings.maxMb,
+    deleteAfterWatch: patch.deleteAfterWatch ?? currentSettings.deleteAfterWatch,
+  };
+  currentSettings = next;
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+  } catch {
+    // Depolama kapalı.
+  }
+  listeners.forEach(fn => fn());
+}
+
+export function useDownloadSettings(): DownloadSettings {
+  return useSyncExternalStore(
+    fn => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    () => currentSettings,
+  );
+}
+
+export async function startFastDownload(params: {
+  title: string;
+  url: string;
+  referer?: string;
+  quality?: string;
+  connections?: number;
+}): Promise<DownloadItem> {
+  const {maxMb, deleteAfterWatch} = getDownloadSettings();
+  const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return invoke<DownloadItem>('download_start', {
+    id,
+    title: params.title,
+    url: params.url,
+    referer: params.referer || undefined,
+    maxMb,
+    deleteAfterWatch,
+    connections: params.connections ?? 8,
+    choice: {
+      variantUrl: params.url,
+      quality: params.quality,
+      connections: params.connections ?? 8,
+    },
+  });
+}
+
+export async function listDownloads(): Promise<DownloadItem[]> {
+  return invoke<DownloadItem[]>('download_list');
+}
+
+export async function cancelDownload(id: string): Promise<boolean> {
+  return invoke<boolean>('download_cancel', {id});
+}
+
+export async function deleteDownload(id: string): Promise<boolean> {
+  return invoke<boolean>('download_delete', {id});
+}
+
+export function openDownloadsManager(autoSaveId?: string) {
+  window.dispatchEvent(new CustomEvent('ozgur:downloads-open', {detail: {autoSaveId}}));
+}
+
+export async function saveDownloadToDevice(id: string, title: string, extFallback = 'mp4'): Promise<void> {
+  const endpoint = `/api/ozgur/downloads/file/${encodeURIComponent(id)}?attachment=1`;
+  const resp = await fetch(endpoint);
+  if (!resp.ok) throw new Error(`Dosya alınamadı (HTTP ${resp.status})`);
+  const disp = resp.headers.get('content-disposition') || '';
+  const match = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(disp);
+  let filename = match ? decodeURIComponent(match[1] || match[2] || '') : '';
+  if (!filename) {
+    const safeTitle = title.replace(/[<>:"/\\|?*]/g, ' ').replace(/\s+/g, ' ').trim() || 'ozgurceizle';
+    const ct = resp.headers.get('content-type') || '';
+    const ext = ct.includes('mp2t') ? 'ts' : ct.includes('m4v') ? 'm4v' : extFallback;
+    filename = `${safeTitle}.${ext}`;
+  }
+  const blob = await resp.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15_000);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}

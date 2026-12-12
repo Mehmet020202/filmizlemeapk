@@ -1,0 +1,53 @@
+/*
+ * TV (kumanda): 3 metreden görünen odak. Odaktaki öğe kalın, açık renkli
+ * bir çerçeve alır; kartlar biraz büyür. Yalnızca TV düzeninde (html[data-tv]).
+ */
+html[data-tv] :focus-visible {
+  outline: 4px solid var(--color-text-primary, #fff);
+  outline-offset: 4px;
+  border-radius: 10px;
+}
+
+html[data-tv] [data-card]:focus-within,
+html[data-tv] [data-profile-tile]:focus-within {
+  transform: scale(1.03);
+  transition: transform 120ms ease-out;
+  position: relative;
+  z-index: 1;
+}
+
+html[data-tv] [data-tv-row] [data-card] {
+  margin: 10px;
+}
+
+html[data-tv] [data-tv-row] {
+  scroll-margin-block: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-tv] [data-card]:focus-within,
+  html[data-tv] [data-profile-tile]:focus-within {
+    transform: none;
+  }
+}
+
+/* Netflix TV düzeni: odaktaki raf kartı dikey afişten yataya yumuşakça açılır,
+   çerçevesi beyaz; büyütme yerine genişleme odak işaretidir. */
+html[data-tv] [data-tv-card] {
+  transition: width 200ms ease-out;
+}
+
+html[data-tv] [data-tv-row] [data-tv-card]:focus-within {
+  transform: none;
+}
+
+html[data-tv] [data-tv-card] :focus-visible {
+  outline-color: white;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-tv] [data-tv-card] {
+    transition: none;
+  }
+}

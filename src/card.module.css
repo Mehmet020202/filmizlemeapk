@@ -1,0 +1,263 @@
+/* Yatay içerik kartı: arka plan görseli, üstünde içerik adı.
+   Renkler ve boşluklar Astryx token'larından. */
+.frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--color-background-surface);
+  isolation: isolate;
+}
+
+.image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: -2;
+}
+
+/* Backdrop bulunamadığında dikey afiş: yüzler genelde üst kısımda. */
+.poster {
+  object-position: center 22%;
+}
+
+.shade {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(0deg, rgb(0 0 0 / 0.78) 0%, rgb(0 0 0 / 0.25) 45%, transparent 70%);
+}
+
+.brand {
+  position: absolute;
+  left: var(--spacing-3);
+  right: var(--spacing-3);
+  bottom: var(--spacing-2);
+  display: flex;
+  align-items: flex-end;
+  min-height: 0;
+}
+
+.title {
+  color: white;
+  font-weight: 700;
+  font-size: var(--font-size-lg);
+  line-height: 1.15;
+  text-shadow: 0 2px 8px rgb(0 0 0 / 0.7);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.badge {
+  position: absolute;
+  top: var(--spacing-2);
+  right: var(--spacing-2);
+}
+
+.busy {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.55);
+}
+
+.progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+
+/* Bir raf: ekran dışındayken tarayıcı içini çizmez, kaydırma hafifler. */
+.rail {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+/* v2: üzerine gelinen ya da odaklanan kart beyaz çerçeveyle öne çıkar
+   (akış platformlarının TV düzenindeki gibi). Çerçeve içe çizilir, kaydırma
+   alanında kırpılmaz; yerleşimi yeniden hesaplatmaz. */
+.rail [data-card] {
+  position: relative;
+  transition: filter 150ms ease;
+}
+
+/* Çerçeve ayrı bir katmanda: kartın içindeki görsel katmanlarının üstünde kalır. */
+.rail [data-card]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px white;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  pointer-events: none;
+}
+
+.rail [data-card]:hover,
+.rail [data-card]:focus-visible {
+  filter: brightness(1.08);
+}
+
+.rail [data-card]:hover::after,
+.rail [data-card]:focus-visible::after {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail [data-card],
+  .rail [data-card]::after {
+    transition: none;
+  }
+}
+
+/* Görselsiz kart: başlıktan türeyen tonda koyu bir zemin, ortada silik baş harf.
+   Üstündeki başlık beyaz olduğu için açık temada da koyu kalır. */
+.fallback {
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: linear-gradient(
+    135deg,
+    hsl(var(--card-hue, 220) 45% 27%) 0%,
+    hsl(calc(var(--card-hue, 220) + 45) 50% 11%) 100%
+  );
+}
+
+/* Dikey afiş kartı: çerçevenin üstüne binmez, kutusunu doldurur. */
+.fallbackFill {
+  position: static;
+  z-index: auto;
+  width: 100%;
+  height: 100%;
+}
+
+.initial {
+  font-size: calc(var(--font-size-lg) * 4.5);
+  font-weight: 800;
+  line-height: 1;
+  color: rgb(255 255 255 / 0.16);
+  user-select: none;
+}
+
+/* v2.1 — akış platformu kartı (BackdropCard isBare): yalnız görsel, köşeler
+   hafif yuvarlak, üstünde içerik logosu. Künye üzerine gelince önizlemede. */
+.bare {
+  border-radius: var(--radius-element, 4px);
+}
+
+.logo {
+  display: block;
+  max-width: 62%;
+  max-height: 46px;
+  object-fit: contain;
+  object-position: left bottom;
+  filter: drop-shadow(0 2px 6px rgb(0 0 0 / 0.65));
+}
+
+.logoLight {
+  filter: brightness(0) invert(1) drop-shadow(0 2px 6px rgb(0 0 0 / 0.65));
+}
+
+/* "Kaldığın yerden devam et": bölüm ve kalan süre görselin üst köşesinde. */
+.caption {
+  position: absolute;
+  top: var(--spacing-2);
+  left: var(--spacing-2);
+  max-width: calc(100% - var(--spacing-4));
+  padding: 2px var(--spacing-2);
+  border-radius: var(--radius-element, 4px);
+  background: rgb(0 0 0 / 0.72);
+  color: white;
+  font-size: var(--font-size-sm, 0.8125rem);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Yeni bölüm etiketi: kartın altında kırmızı şerit. */
+.flag {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  padding: 2px var(--spacing-2);
+  border-radius: var(--radius-element, 4px) var(--radius-element, 4px) 0 0;
+  background: var(--color-accent, #e50914);
+  color: white;
+  font-size: var(--font-size-sm, 0.8125rem);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* İlk 10: büyük çerçeveli sıra numarası ve dikey afiş yan yana. */
+.top10 {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  aspect-ratio: 16 / 9;
+}
+
+.rank {
+  flex: 1 1 50%;
+  font-size: calc(var(--top10-height, 160px) * 1.05);
+  line-height: 0.8;
+  font-weight: 900;
+  letter-spacing: -0.06em;
+  text-align: right;
+  color: var(--color-background-body, black);
+  -webkit-text-stroke: 3px rgb(255 255 255 / 0.55);
+  paint-order: stroke fill;
+  user-select: none;
+  margin-right: -0.12em;
+}
+
+.top10Poster {
+  position: relative;
+  flex: 0 0 auto;
+  height: 100%;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border-radius: var(--radius-element, 4px);
+  background: var(--color-background-surface);
+}
+
+.top10Poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Vitrinin altındaki raflar vitrinin alt kısmına biner. */
+.overHero {
+  position: relative;
+  z-index: 1;
+  margin-top: calc(-1 * clamp(48px, 7vw, 140px));
+}
+
+/* İlk 10 kartı: kart zemini yok; beyaz çerçeve yalnız afişte. */
+.top10Rail [data-card] {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.top10Rail [data-card]::after {
+  display: none;
+}
+
+.top10Rail [data-card]:hover .top10Poster,
+.top10Rail [data-card]:focus-visible .top10Poster {
+  outline: 2px solid white;
+  outline-offset: -2px;
+}
