@@ -234,7 +234,7 @@ export function DownloadChoiceDialog({
 
                   <Switch
                     label="İndirme bitince bilgisayara / cihaza otomatik kaydet"
-                    description="Dosya hazır olduğunda tarayıcı indirme klasörüne otomatik olarak aktarılır."
+                    description="İndirmeyi başlatmadan önce kaydedilecek dosya konumunu seçersin."
                     value={saveToDevice}
                     onChange={setSaveToDevice}
                   />

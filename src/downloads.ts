@@ -6,6 +6,16 @@ import {invoke} from '@tauri-apps/api/core';
 
 const SETTINGS_KEY = 'ozgurceizle.downloads.settings.v1';
 
+interface DownloadFileHandle {
+  createWritable(): Promise<{write(data: Blob): Promise<void>; close(): Promise<void>}>;
+}
+
+interface SavePickerWindow extends Window {
+  showSaveFilePicker?: (options: {suggestedName: string}) => Promise<DownloadFileHandle>;
+}
+
+const selectedSaveHandles = new Map<string, DownloadFileHandle>();
+
 export interface DownloadItem {
   id: string;
   title: string;
@@ -192,6 +202,29 @@ export function openDownloadsManager(autoSaveId?: string) {
   window.dispatchEvent(new CustomEvent('ozgur:downloads-open', {detail: {autoSaveId}}));
 }
 
+/** Save a destination chosen from the download confirmation click, before async work begins. */
+export async function requestDownloadSaveHandle(title: string, url: string): Promise<DownloadFileHandle | null> {
+  const picker = (window as SavePickerWindow).showSaveFilePicker;
+  if (!picker) return null;
+
+  let sourceUrl = url;
+  try {
+    const parsed = new URL(url, window.location.href);
+    sourceUrl = parsed.searchParams.get('url') || url;
+  } catch {
+    // Use the original stream address when it is not an absolute URL.
+  }
+  const extension = /\.m3u8(?:$|[?#])/i.test(sourceUrl)
+    ? 'ts'
+    : /\.([a-z0-9]{2,5})(?:$|[?#])/i.exec(sourceUrl)?.[1]?.toLowerCase() || 'mp4';
+  const safeTitle = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim() || 'video';
+  return picker.call(window, {suggestedName: `${safeTitle}.${extension}`});
+}
+
+export function attachDownloadSaveHandle(id: string, handle: DownloadFileHandle | null): void {
+  if (handle) selectedSaveHandles.set(id, handle);
+}
+
 export async function saveDownloadToDevice(id: string, title: string, extFallback = 'mp4'): Promise<void> {
   const endpoint = `/api/ozgur/downloads/file/${encodeURIComponent(id)}?attachment=1`;
   const resp = await fetch(endpoint);
@@ -206,6 +239,19 @@ export async function saveDownloadToDevice(id: string, title: string, extFallbac
     filename = `${safeTitle}.${ext}`;
   }
   const blob = await resp.blob();
+  const handle = selectedSaveHandles.get(id);
+  if (handle) {
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(blob);
+      await writable.close();
+      selectedSaveHandles.delete(id);
+      return;
+    } catch (error) {
+      selectedSaveHandles.delete(id);
+      throw error;
+    }
+  }
   const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = blobUrl;

@@ -31,6 +31,8 @@ import {
   formatBytes,
   formatEta,
   listDownloads,
+  attachDownloadSaveHandle,
+  requestDownloadSaveHandle,
   saveDownloadToDevice,
   updateDownloadSettings,
   useDownloadSettings,
@@ -467,12 +469,18 @@ export function DownloadsDialog({
   const supported = true;
 
   const triggerSave = useCallback(
-    async (item: DownloadItem) => {
+    async (item: DownloadItem, askForLocation = false) => {
       setSavingId(item.id);
       try {
+        if (askForLocation) {
+          const handle = await requestDownloadSaveHandle(item.title, item.filePath);
+          if ((window as Window & {showSaveFilePicker?: unknown}).showSaveFilePicker && !handle) return;
+          attachDownloadSaveHandle(item.id, handle);
+        }
         await saveDownloadToDevice(item.id, item.title);
         showToast({body: `Dosya cihaza kaydedildi: ${item.title}`, uniqueID: `saved-${item.id}`});
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         const msg = errorText(err);
         setError(msg);
         showToast({body: `Cihaza kaydedilemedi: ${msg}`, type: 'error'});
@@ -668,7 +676,7 @@ export function DownloadsDialog({
                                 size="sm"
                                 isLoading={savingId === item.id}
                                 icon={<Icon icon={DownloadSimple} />}
-                                onClick={() => void triggerSave(item)}
+                                onClick={() => void triggerSave(item, true)}
                               />
                             )}
                             <Button

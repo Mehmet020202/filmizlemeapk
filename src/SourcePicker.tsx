@@ -18,7 +18,7 @@ import {errorText, looksLikeHls, playableSources} from './api';
 import type {MediaItem, StreamResult, StreamVariant} from './api';
 import {DownloadChoiceDialog} from './DownloadChoiceDialog';
 import type {DownloadChoice} from './downloads';
-import {openDownloadsManager, startFastDownload} from './downloads';
+import {attachDownloadSaveHandle, openDownloadsManager, requestDownloadSaveHandle, startFastDownload} from './downloads';
 import {AddToListButton} from './ListMenu';
 import {MetaInfo} from './MetaInfo';
 import {CastDialog} from './CastDialog';
@@ -71,19 +71,23 @@ export function SourcePicker({title, stream, isLoading, item, castStartAt = 0, o
     setDownloadIndex(null);
     setIsQueueBusy(true);
     try {
+      const targetUrl = choice.variantUrl || fallbackVariant.streamUrl;
+      const saveHandle = choice.saveToDevice ? await requestDownloadSaveHandle(title, targetUrl) : null;
       const job = await startFastDownload({
         title,
-        url: choice.variantUrl || fallbackVariant.streamUrl,
+        url: targetUrl,
         referer: choice.referer ?? fallbackVariant.referer,
         quality: choice.quality || fallbackVariant.quality,
         connections: choice.connections ?? 8,
       });
+      attachDownloadSaveHandle(job.id, saveHandle);
       showToast({
         body: `IDM Hızlı İndirme başlatıldı (${choice.connections ?? 8}x bağlantı): ${title}`,
         uniqueID: 'fast-download-queue',
       });
       openDownloadsManager(choice.saveToDevice ? job.id : undefined);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       showToast({body: `İndirme başlatılamadı: ${errorText(err)}`, type: 'error'});
     } finally {
       setIsQueueBusy(false);

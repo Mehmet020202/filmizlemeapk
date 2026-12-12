@@ -53,7 +53,7 @@ import {formatTime} from './player/playerUtils';
 import {isAndroid} from './tv';
 import {isTauriRuntime} from './webApi';
 import {DownloadChoiceDialog} from './DownloadChoiceDialog';
-import {openDownloadsManager} from './downloads';
+import {attachDownloadSaveHandle, openDownloadsManager, requestDownloadSaveHandle} from './downloads';
 import type {DownloadChoice, DownloadItem} from './downloads';
 import {sourceDisplayName} from './sourceLabel';
 
@@ -816,10 +816,12 @@ export function Player({
       const subtitleUrl = subtitlesFor(variant, currentStream)[0]?.file || undefined;
       const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const connections = choice?.connections ?? 8;
+      const downloadUrl = choice?.variantUrl || variant.streamUrl;
+      const saveHandle = choice?.saveToDevice ? await requestDownloadSaveHandle(downloadTitle, downloadUrl) : null;
       const job = await invoke<DownloadItem>('download_start', {
         id,
         title: downloadTitle,
-        url: choice?.variantUrl || variant.streamUrl,
+        url: downloadUrl,
         referer: choice?.referer ?? (variant.referer || undefined),
         subtitleUrl,
         maxMb,
@@ -827,9 +829,11 @@ export function Player({
         connections,
         choice,
       });
+      attachDownloadSaveHandle(job.id, saveHandle);
       showToast({body: `IDM Hızlı İndirme başlatıldı (${connections}x bağlantı): ${downloadTitle}`, uniqueID: 'player-download'});
       openDownloadsManager(choice?.saveToDevice ? job.id : undefined);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       const detail = err instanceof Error ? err.message : String(err || 'Bilinmeyen hata');
       showToast({body: `İndirme başlatılamadı: ${detail}`, type: 'error', uniqueID: 'player-download'});
     } finally {

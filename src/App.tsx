@@ -721,7 +721,13 @@ export function App() {
     iptv: 'IPTV Arşivi',
   };
   const feedModeLabel =
-    feedMode === 'latest' ? 'En Son Yüklenenler' : feedMode === 'recommended' ? 'Tavsiye Edilenler' : null;
+    feedMode === 'latest'
+      ? 'En Son Yüklenenler'
+      : feedMode === 'recommended'
+        ? providerFilter === 'hdfilmcehennemi'
+          ? 'Tavsiye Filmler'
+          : 'Tavsiye Edilenler'
+        : null;
   const heading = isSearchView
     ? `“${activeQuery}” ${t('search.resultsSuffix')}`
     : activeList
@@ -919,8 +925,12 @@ export function App() {
             title={`${cfNotice.providerId === 'anizm' ? 'Anizm.net' : 'HDFilmCehennemi.nl'} sunucu erişimi Cloudflare koruması altında`}
             description={
               cfNotice.providerId === 'anizm'
-                ? 'Şu an AniList + Açık Akış köprüsü üzerinden tam anime kataloğu gösteriliyor (aşağı kaydırdıkça eski animeler de yüklenir). Anizm.net’in doğrudan kendi listesi için Ayarlar → Siteler’den cf_clearance çerezi ekleyebilirsin.'
-                : 'Cloudflare engeli nedeniyle sitenin birebir “/tavsiye-filmler/” HTML listesi yerine Sinema Köprüsü önerileri gösteriliyor. Doğrudan site listesini çekmek için Ayarlar → Siteler kısmından tarayıcı cf_clearance çerezi ekleyebilirsin.'
+                ? feedMode === 'latest'
+                  ? 'Anizm.net /yeniler sayfasına şu an erişilemiyor; bu akış engel kalkana kadar boş kalabilir. Doğrudan liste için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
+                  : 'Şu an AniList + Açık Akış köprüsü üzerinden anime kataloğu gösteriliyor. Anizm.net’in doğrudan kendi listesi için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
+                : feedMode === 'recommended'
+                  ? 'HDFilmCehennemi tavsiye listesi Cloudflare tarafından engelleniyor; şu an yedek katalog gösteriliyor. Doğrudan /category/tavsiye-filmler-izle6/ listesini çekmek için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
+                  : 'HDFilmCehennemi sayfalarına doğrudan erişim Cloudflare tarafından engelleniyor; yedek katalog gösteriliyor. Doğrudan site listeleri için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
             }
             collapsible={false}>
             <Button label="Ayarlar → Siteler" size="sm" variant="secondary" onClick={() => setIsSettingsOpen(true)} />
@@ -981,7 +991,7 @@ export function App() {
                 onClick={() => setFeedMode('latest')}
               />
               <Button
-                label="Tavsiye Edilenler"
+                label={providerFilter === 'hdfilmcehennemi' ? 'Tavsiye Filmler' : 'Tavsiye Edilenler'}
                 size="sm"
                 variant={feedMode === 'recommended' ? 'primary' : 'secondary'}
                 icon={<Icon icon={Star} />}

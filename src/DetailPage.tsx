@@ -45,7 +45,7 @@ import {useSettings} from './settings';
 import type {EpisodeItem, MediaItem, StreamVariant} from './api';
 import {DownloadChoiceDialog} from './DownloadChoiceDialog';
 import type {DownloadChoice} from './downloads';
-import {openDownloadsManager, startFastDownload} from './downloads';
+import {attachDownloadSaveHandle, openDownloadsManager, requestDownloadSaveHandle, startFastDownload} from './downloads';
 import {useT} from './i18n';
 import {currentTmdbId, isManualMatch, searchTmdbCandidates, setTmdbMatch, tmdbImage, useArtwork, useIsDarkLogo} from './artwork';
 import type {TmdbCandidate, TmdbRef} from './artwork';
@@ -298,16 +298,20 @@ function DetailBody({
     setDownloadPrompt(null);
     if (!fallback) return;
     try {
+      const targetUrl = choice.variantUrl || fallback.streamUrl;
+      const saveHandle = choice.saveToDevice ? await requestDownloadSaveHandle(dlTitle, targetUrl) : null;
       const job = await startFastDownload({
         title: dlTitle,
-        url: choice.variantUrl || fallback.streamUrl,
+        url: targetUrl,
         referer: choice.referer ?? fallback.referer,
         quality: choice.quality || fallback.quality,
         connections: choice.connections ?? 8,
       });
+      attachDownloadSaveHandle(job.id, saveHandle);
       showToast({body: `IDM Hızlı İndirme başlatıldı (${choice.connections ?? 8}x bağlantı): ${dlTitle}`, uniqueID: 'detail-fast-dl'});
       openDownloadsManager(choice.saveToDevice ? job.id : undefined);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       showToast({body: `İndirme başlatılamadı: ${errorText(err)}`, type: 'error'});
     }
   };

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
 import type {Request, Response} from 'express';
@@ -21,7 +22,7 @@ export function unwrapDownloadTarget(rawUrl: string, rawReferer?: string): {url:
   return {url, referer};
 }
 
-const DOWNLOAD_DIR = '/tmp/ozgur-downloads';
+const DOWNLOAD_DIR = process.env.OZGUR_DOWNLOAD_DIR || path.join(tmpdir(), 'ozgur-downloads');
 const DEFAULT_CONNECTIONS = 8;
 
 fs.mkdirSync(DOWNLOAD_DIR, {recursive: true});
@@ -679,9 +680,37 @@ export function serveDownloadFile(req: Request, res: Response, id: string) {
 
   const range = req.headers.range;
   if (range) {
-    const parts = range.replace(/bytes=/, '').split('-');
-    const start = Number.parseInt(parts[0] || '0', 10);
-    const end = parts[1] ? Number.parseInt(parts[1], 10) : stat.size - 1;
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+    if (!match || stat.size === 0 || (!match[1] && !match[2])) {
+      res.setHeader('Content-Range', `bytes */${stat.size}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.status(416).end();
+      return;
+    }
+
+    let start: number;
+    let end: number;
+    if (!match[1]) {
+      const suffixLength = Number(match[2]);
+      if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+        res.setHeader('Content-Range', `bytes */${stat.size}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.status(416).end();
+        return;
+      }
+      start = Math.max(0, stat.size - suffixLength);
+      end = stat.size - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Number(match[2]) : stat.size - 1;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= stat.size || start > end) {
+        res.setHeader('Content-Range', `bytes */${stat.size}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.status(416).end();
+        return;
+      }
+      end = Math.min(end, stat.size - 1);
+    }
     const chunkSize = end - start + 1;
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${stat.size}`,

@@ -1,3 +1,5 @@
+import {isIP} from 'node:net';
+
 export type MediaType = 'movie' | 'series';
 
 export interface EpisodeItem {
@@ -538,11 +540,32 @@ export function isSafePublicHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (!host || BLOCKED_HOSTS.has(host) || host.endsWith('.local') || host.endsWith('.internal')) return false;
-    if (/^127\.|^10\.|^192\.168\.|^169\.254\.|^0\./.test(host)) return false;
-    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
-    if (host === '::1' || host === '[::1]' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return false;
+
+    const ipVersion = isIP(host);
+    if (ipVersion === 4) {
+      const octets = host.split('.').map(Number);
+      const [a, b] = octets;
+      if (
+        a === 0 || a === 10 || a === 127 || a >= 224 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && (b === 0 || b === 2 || b === 168)) ||
+        (a === 198 && (b === 18 || b === 19))
+      ) return false;
+    } else if (ipVersion === 6) {
+      const normalized = host.toLowerCase();
+      if (
+        normalized === '::' || normalized === '::1' ||
+        normalized.startsWith('fc') || normalized.startsWith('fd') ||
+        normalized.startsWith('fe8') || normalized.startsWith('fe9') ||
+        normalized.startsWith('fea') || normalized.startsWith('feb') ||
+        normalized.startsWith('ff') || normalized.startsWith('2001:db8:') ||
+        normalized.startsWith('::ffff:')
+      ) return false;
+    }
     return true;
   } catch {
     return false;
@@ -612,10 +635,11 @@ async function tryDirectCloudflareSite(
   origin: string,
   pathUrl: string,
   fallbackNote: string,
+  bypassCooldown = false,
 ): Promise<string | null> {
   const cfg = providerCookies.get(providerId);
   const blockedUntil = providerCfBlockedUntil.get(providerId) ?? 0;
-  if (!cfg?.cookie && Date.now() < blockedUntil) {
+  if (!bypassCooldown && !cfg?.cookie && Date.now() < blockedUntil) {
     return null;
   }
   const t0 = Date.now();
@@ -1260,6 +1284,23 @@ async function fetchHdFilmCehennemi(
   const t0 = Date.now();
 
   try {
+    if (mode === 'recommended') {
+      const categoryPath = `/category/tavsiye-filmler-izle6/${safePage > 1 ? `page/${safePage}/` : ''}`;
+      const categoryHtml = await tryDirectCloudflareSite(
+        'hdfilmcehennemi',
+        'HDFilmCehennemi.nl',
+        HDFC_NL_ORIGIN,
+        categoryPath,
+        'HDFilmCehennemi tavsiye filmleri sayfası erişilemedi',
+        true,
+      );
+      if (categoryHtml) {
+        const movies = parseHdFilmCehennemiHtml(categoryHtml, HDFC_NL_ORIGIN, {recommended: true})
+          .filter(item => item.mediaType === 'movie');
+        if (movies.length > 0) return movies;
+      }
+    }
+
     if (mode === 'search') {
       const q = searchTerm.trim();
       if (!q) return [];
@@ -1532,7 +1573,7 @@ async function fetchHdFilmCehennemi(
       mode === 'latest'
         ? `/yeni-eklenenler/${pageSuffix}`
         : mode === 'recommended'
-          ? `/tavsiye-filmler/${pageSuffix}`
+          ? `/category/tavsiye-filmler-izle6/${pageSuffix}`
           : mode === 'search'
             ? `/?s=${encodeURIComponent(searchTerm)}`
             : `/${pageSuffix}`;
@@ -1772,7 +1813,7 @@ async function fetchTvMazeSeries(
 }
 
 // ── Anizm.com.tr Live Scraper (+ AniList fallback) ──
-const ANIZM_ORIGIN = 'https://anizm.com.tr';
+const ANIZM_ORIGIN = 'https://anizm.net';
 
 const ANIZM_GENRE_CATEGORIES: Array<{id: number; label: string}> = [
   {id: 2, label: 'Aksiyon'},
@@ -1826,9 +1867,17 @@ async function fetchAnizmComTrHtml(pathOrUrl: string, timeoutMs = 6500): Promise
     };
     if (cfg?.cookie) headers.Cookie = cfg.cookie;
     const resp = await fetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      if (resp.status === 403 || resp.status === 503 || resp.headers.get('cf-mitigated') === 'challenge') {
+        providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
+      }
+      return null;
+    }
     const html = await resp.text();
-    if (/Attention Required!|Just a moment|cf-browser-verification/i.test(html)) return null;
+    if (/Attention Required!|Just a moment|cf-browser-verification/i.test(html)) {
+      providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
+      return null;
+    }
     return html;
   } catch {
     return null;
@@ -1845,7 +1894,7 @@ async function refreshAnizmGenreIndex(): Promise<void> {
   );
   for (const {label, html} of settled) {
     if (!html) continue;
-    const linkRe = /<a[^>]+class="[^"]*v3-catalog-poster[^"]*"[^>]+href="(https:\/\/anizm\.com\.tr\/[^"]+)"/gi;
+    const linkRe = /<a[^>]+class="[^"]*v3-catalog-poster[^"]*"[^>]+href="(https:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\/[^"]+)"/gi;
     let m: RegExpExecArray | null;
     while ((m = linkRe.exec(html)) !== null) {
       const u = m[1];
@@ -1865,21 +1914,31 @@ function parseAnizmYenilerCards(html: string, baseTimeMs = Date.now()): MediaIte
   const items: MediaItem[] = [];
   const seen = new Set<string>();
   const cardRe = /<article[^>]+class="[^"]*v3-episode-card[^"]*"[^>]*>([\s\S]{0,2400}?)<\/article>/gi;
+  const cards: Array<{block: string; href?: string; fallback: boolean}> = [];
   let m: RegExpExecArray | null;
-  while ((m = cardRe.exec(html)) !== null && items.length < 48) {
-    const block = m[1];
-    const hrefM = /<a[^>]+href="([^"]+)"/i.exec(block);
-    const rawHref = hrefM?.[1];
+  while ((m = cardRe.exec(html)) !== null && cards.length < 48) cards.push({block: m[1], fallback: false});
+  if (cards.length === 0) {
+    const linkRe = /<a\b[^>]*href="([^"]+-\d+-bolum(?:-[^"]*)?)"[^>]*>([\s\S]{0,1800}?)<\/a>/gi;
+    while ((m = linkRe.exec(html)) !== null && cards.length < 48) {
+      cards.push({href: m[1], block: m[2], fallback: true});
+    }
+  }
+  for (const card of cards) {
+    const block = card.block;
+    const hrefM = card.href ? null : /<a[^>]+href="([^"]+)"/i.exec(block);
+    const rawHref = card.href ?? hrefM?.[1];
     if (!rawHref) continue;
     const url = rawHref.startsWith('http') ? rawHref : `${ANIZM_ORIGIN}${rawHref.startsWith('/') ? '' : '/'}${rawHref}`;
     if (seen.has(url)) continue;
 
-    const titleM = /<h3>([\s\S]*?)<\/h3>/i.exec(block);
-    const title = decodeHtmlEntities((titleM?.[1] || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+    const titleM = /<h3[^>]*>([\s\S]*?)<\/h3>/i.exec(block);
+    const plainText = decodeHtmlEntities(block.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    const episodeMatch = plainText.match(/\b(\d+\s*\.?\s*(?:Bölüm|Bölümü)(?:\s+Final)?(?:\s*\([^)]*\))?)/i);
+    const title = decodeHtmlEntities((titleM?.[1] || (card.fallback && episodeMatch ? plainText.slice(0, episodeMatch.index) : plainText)).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
     if (!title) continue;
 
-    const epM = /<span>([\s\S]*?)<\/span>/i.exec(block);
-    const epLabel = epM ? decodeHtmlEntities(epM[1].replace(/<[^>]+>/g, '').trim()) : 'Yeni Bölüm';
+    const epM = /<span[^>]*>([\s\S]*?)<\/span>/i.exec(block);
+    const epLabel = epM ? decodeHtmlEntities(epM[1].replace(/<[^>]+>/g, '').trim()) : episodeMatch?.[1] || 'Yeni Bölüm';
     const whenM = /<small[^>]*class="[^"]*v3-episode-added-at[^"]*"[^>]*>([\s\S]*?)<\/small>/i.exec(block);
     const whenLabel = whenM ? decodeHtmlEntities(whenM[1].replace(/<[^>]+>/g, '').trim()) : '';
 
@@ -2569,7 +2628,8 @@ async function fetchAnizm(
       }
     }
   } else if (mode === 'latest') {
-    await refreshAnizmGenreIndex();
+    // Yeniler cards already contain all data needed for this feed; avoid
+    // fanning out to 14 genre pages before loading the requested list.
     const yenilerPath = safePage > 1 ? `/yeniler?sayfa=${safePage}` : '/yeniler';
     const html = await fetchAnizmComTrHtml(yenilerPath, 6500);
     if (html) {
@@ -2580,6 +2640,13 @@ async function fetchAnizm(
         return parsed;
       }
     }
+    providerHealthMap.set('anizm', {
+      id: 'anizm',
+      name: 'Anizm.net',
+      ok: false,
+      latencyMs: Date.now() - t0,
+      lastError: html ? 'Yeni bölümler listesi çözümlenemedi' : 'Anizm.net /yeniler sayfasına erişilemedi',
+    });
     return [];
   } else {
     await refreshAnizmGenreIndex();
@@ -3352,7 +3419,7 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
     }
   }
 
-  if (/^https?:\/\/(?:www\.)?anizm\.com\.tr\//i.test(item.url) && isSafePublicHttpUrl(item.url)) {
+  if (/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(item.url) && isSafePublicHttpUrl(item.url)) {
     let targetSeriesUrl = item.url;
     const html = await fetchAnizmComTrHtml(item.url, 6000);
     if (html) {
@@ -3360,7 +3427,9 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
       if (/-bolum(?:-izle)?\/?$/i.test(item.url) || !html.includes('v3-anime-episode-grid')) {
         const crumbIdx = html.indexOf('v3-breadcrumb');
         const crumbSlice = crumbIdx !== -1 ? html.slice(crumbIdx, crumbIdx + 1200) : '';
-        const crumbLinks = [...crumbSlice.matchAll(/<a[^>]+href="(https:\/\/anizm\.com\.tr\/[^"]+)"/gi)].map(m => m[1]);
+        const crumbLinks = [...crumbSlice.matchAll(/<a[^>]+href="([^"]+)"/gi)]
+          .map(m => m[1])
+          .filter(u => /^https:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(u));
         const parentHref = crumbLinks.find(u => u !== ANIZM_ORIGIN && u !== `${ANIZM_ORIGIN}/`);
         if (parentHref && isSafePublicHttpUrl(parentHref)) {
           targetSeriesUrl = parentHref;
@@ -3503,7 +3572,7 @@ export async function extractMovieStream(item: MediaItem): Promise<StreamResult 
     }
   }
 
-  if (/^https?:\/\/(?:www\.)?anizm\.com\.tr\//i.test(item.url)) {
+  if (/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(item.url)) {
     if (/-bolum(?:-izle)?\/?$/i.test(item.url) || /-izle\/?$/i.test(item.url)) {
       const directSources = await extractAnizmComTrStream(item.url);
       if (directSources.length > 0) {
@@ -3623,7 +3692,7 @@ export async function extractEpisodeStream(
       };
     }
   }
-  if (/^https?:\/\/(?:www\.)?anizm\.com\.tr\//i.test(cleanUrl)) {
+  if (/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(cleanUrl)) {
     const anizmSources = await extractAnizmComTrStream(cleanUrl);
     if (anizmSources.length > 0) {
       const first = anizmSources[0];
