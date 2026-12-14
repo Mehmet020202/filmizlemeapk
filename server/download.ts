@@ -8,9 +8,10 @@ import {isSafePublicHttpUrl} from './catalog.ts';
 export function unwrapDownloadTarget(rawUrl: string, rawReferer?: string): {url: string; referer?: string} {
   let url = rawUrl.trim();
   let referer = rawReferer?.trim() || undefined;
-  if (url.startsWith('/api/ozgur/hls-proxy?')) {
+  const proxyIdx = url.indexOf('/api/ozgur/hls-proxy?');
+  if (proxyIdx >= 0) {
     try {
-      const qs = new URLSearchParams(url.slice('/api/ozgur/hls-proxy?'.length));
+      const qs = new URLSearchParams(url.slice(proxyIdx + '/api/ozgur/hls-proxy?'.length));
       const innerUrl = qs.get('url')?.trim();
       const innerRef = qs.get('ref')?.trim();
       if (innerUrl) url = innerUrl;
@@ -232,7 +233,7 @@ async function probeRemoteFile(url: string, referer?: string): Promise<{
 }
 
 function isHlsPlaylistUrl(url: string): boolean {
-  return /\.m3u8(?:$|\?)/i.test(url) || /\/master\.txt(?:$|\?)/i.test(url);
+  return /\.m3u8(?:$|\?)/i.test(url) || /\/master\.txt(?:$|\?)/i.test(url) || /\/(?:mn|m3|hls)\//i.test(url);
 }
 
 export async function getDownloadOptions(rawUrl: string, rawReferer?: string) {

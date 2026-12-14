@@ -16,7 +16,10 @@ import {
   getProviderCookieStatus,
   getProviderHealth,
   getRecommendedCatalog,
+  getSeyirTurkStatus,
   isSafePublicHttpUrl,
+  loginSeyirTurkAccount,
+  logoutSeyirTurkAccount,
   searchCatalog,
   setAnizmCookie,
   setProviderCookie,
@@ -168,6 +171,30 @@ app.post('/api/ozgur/anizm/cookie', (req, res) => {
 app.get('/api/ozgur/provider/status', (req, res) => {
   const providerId = String(req.query.providerId ?? 'hdfilmcehennemi');
   res.json(getProviderCookieStatus(providerId));
+});
+
+app.get('/api/ozgur/seyirturk/status', (_req, res) => {
+  res.json(getSeyirTurkStatus());
+});
+
+app.post('/api/ozgur/seyirturk/login', async (req, res) => {
+  try {
+    const username = String(req.body?.username ?? '');
+    const password = String(req.body?.password ?? '');
+    const result = await loginSeyirTurkAccount(username, password);
+    res.status(result.ok ? 200 : 401).json({
+      ok: result.ok,
+      error: result.error ?? null,
+      status: result.status,
+    });
+  } catch (err) {
+    res.status(500).json({ok: false, error: err instanceof Error ? err.message : 'Giriş yapılamadı'});
+  }
+});
+
+app.post('/api/ozgur/seyirturk/logout', (_req, res) => {
+  const status = logoutSeyirTurkAccount();
+  res.json({ok: true, status});
 });
 
 app.post('/api/ozgur/provider/cookie', (req, res) => {
@@ -480,14 +507,15 @@ app.get('/api/ozgur/proxy', async (req, res) => {
   }
 });
 
-// ── HLS & Video Stream Referer/Origin Proxy ──
-function rewriteHlsPlaylist(body: string, baseUrl: string, ref: string): string {
+// ── HLS & Video Stream Referer/Origin/Cookie Proxy ──
+function rewriteHlsPlaylist(body: string, baseUrl: string, ref: string, ck = ''): string {
   const wrap = (rawRef: string) => {
     try {
       const abs = new URL(rawRef, baseUrl).toString();
       if (!isSafePublicHttpUrl(abs)) return rawRef;
       const qs = new URLSearchParams();
       if (ref) qs.set('ref', ref);
+      if (ck) qs.set('ck', ck);
       qs.set('url', abs);
       return `/api/ozgur/hls-proxy?${qs.toString()}`;
     } catch {
@@ -511,6 +539,7 @@ app.get('/api/ozgur/hls-proxy', async (req, res) => {
   try {
     const target = String(req.query.url ?? '').trim();
     const ref = String(req.query.ref ?? '').trim();
+    const ck = String(req.query.ck ?? '').trim();
     if (!isSafePublicHttpUrl(target)) {
       res.status(400).send('Geçersiz akış adresi');
       return;
@@ -524,6 +553,9 @@ app.get('/api/ozgur/hls-proxy', async (req, res) => {
       headers.Referer = ref;
       headers.Origin = new URL(ref).origin;
     }
+    if (ck) {
+      headers.Cookie = ck;
+    }
     if (typeof req.headers.range === 'string') {
       headers.Range = req.headers.range;
     }
@@ -535,11 +567,11 @@ app.get('/api/ozgur/hls-proxy', async (req, res) => {
     }
 
     const ct = (upstream.headers.get('content-type') || '').toLowerCase();
-    const looksPlaylist = ct.includes('mpegurl') || ct.startsWith('text/') || /\.(?:m3u8|txt)(?:$|\?)/i.test(target);
+    const looksPlaylist = ct.includes('mpegurl') || ct.startsWith('text/') || /\.(?:m3u8|txt)(?:$|\?)/i.test(target) || /\/w\//i.test(target);
     if (looksPlaylist) {
       const rawText = await upstream.text();
       if (/^\s*#EXTM3U/i.test(rawText)) {
-        const rewritten = rewriteHlsPlaylist(rawText, upstream.url || target, ref);
+        const rewritten = rewriteHlsPlaylist(rawText, upstream.url || target, ref, ck);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
         res.send(rewritten);

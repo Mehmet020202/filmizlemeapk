@@ -18,7 +18,13 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 
 import type {MediaItem, ProviderInfo} from './api';
-import {errorText} from './api';
+import {
+  api,
+  canUseNativeProviderVerification,
+  clearNativeProviderSession,
+  errorText,
+  openNativeProviderVerification,
+} from './api';
 import {invoke} from '@tauri-apps/api/core';
 import {useT} from './i18n';
 import type {TranslationKey} from './i18n';
@@ -119,6 +125,43 @@ export function SettingsDialog({
   const [hdfCookie, setHdfCookie] = useState('');
   const [hdfStatusMsg, setHdfStatusMsg] = useState<string | null>(null);
   const [hdfBusy, setHdfBusy] = useState(false);
+  const [hdfLiveStatus, setHdfLiveStatus] = useState<{
+    hasCookie: boolean;
+    cfBlocked: boolean;
+    activeOrigin?: string;
+    seyirTurkVip?: boolean;
+  } | null>(null);
+  const [seyirUser, setSeyirUser] = useState('');
+  const [seyirPass, setSeyirPass] = useState('');
+  const [seyirBusy, setSeyirBusy] = useState(false);
+  const [seyirMsg, setSeyirMsg] = useState<string | null>(null);
+  const [seyirStatus, setSeyirStatus] = useState<{
+    loggedIn: boolean;
+    username: string;
+    email: string;
+    userId: string;
+    vipActive: boolean;
+    probeCount?: number;
+    lastError: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadHdfStatus = () => {
+      void api.providerStatus('hdfilmcehennemi').then(st => {
+        if (!cancelled) setHdfLiveStatus(st);
+      });
+      void api.seyirTurkStatus().then(st => {
+        if (!cancelled) setSeyirStatus(st);
+      });
+    };
+    loadHdfStatus();
+    window.addEventListener('ozgur:provider-session-updated', loadHdfStatus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('ozgur:provider-session-updated', loadHdfStatus);
+    };
+  }, []);
 
   useEffect(() => {
     if (!deviceCode) return undefined;
@@ -428,17 +471,140 @@ export function SettingsDialog({
             />
           ))}
           <VStack gap={2} paddingBlockStart={2}>
-            <Heading level={4}>HDFilmCehennemi.nl Cloudflare Köprüsü & Çerez (İsteğe Bağlı)</Heading>
+            <Heading level={4}>seyirTURK VIP Hesabı (Hdfilmcehennemi-2 / hdfilmcehennemi.nl)</Heading>
             <Text type="supporting" color="secondary">
-              HDFilmCehennemi.nl Cloudflare koruması aktif olduğunda uygulama otomatik olarak kesintisiz sinema köprüsünü ve yüksek hızlı akış kaynaklarını kullanır. Dilersen tarayıcıdan aldığın cf_clearance çerezini ekleyebilirsin.
+              {seyirStatus?.loggedIn
+                ? seyirStatus.vipActive
+                  ? `Bağlı hesap: ${seyirStatus.username} (${seyirStatus.email || `ID #${seyirStatus.userId}`}) · VIP aktif — Hdfilmcehennemi-2 (hdfilmcehennemi.nl${seyirStatus.probeCount ? ` · ${seyirStatus.probeCount}+ içerik doğrulandı` : ''}) doğrudan kullanılıyor.`
+                  : `Bağlı hesap: ${seyirStatus.username} · ${seyirStatus.lastError || 'VIP yetkisi aktif değil; yedek kaynak kullanılıyor.'}`
+                : 'Kendi seyirTURK VIP kullanıcı adı ve şifrenle giriş yap; Hdfilmcehennemi-2 (hdfilmcehennemi.nl) filmleri, dizileri ve yayınları doğrudan uygulamaya gelsin. Bilgiler yalnızca cihazında saklanır.'}
             </Text>
+            {seyirStatus?.loggedIn ? (
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Button
+                  label="seyirTURK Çıkış Yap"
+                  variant="secondary"
+                  size="sm"
+                  isLoading={seyirBusy}
+                  onClick={() => {
+                    setSeyirBusy(true);
+                    void api
+                      .seyirTurkLogout()
+                      .then(() => {
+                        setSeyirStatus({
+                          loggedIn: false,
+                          username: '',
+                          email: '',
+                          userId: '',
+                          vipActive: false,
+                          lastError: null,
+                        });
+                        setSeyirMsg('seyirTURK oturumu kapatıldı.');
+                      })
+                      .catch(err => setSeyirMsg(errorText(err)))
+                      .finally(() => setSeyirBusy(false));
+                  }}
+                />
+                {seyirMsg && <Text type="supporting" color="secondary">{seyirMsg}</Text>}
+              </HStack>
+            ) : (
+              <VStack gap={2}>
+                <TextInput
+                  label="seyirTURK Kullanıcı Adı"
+                  placeholder="Kullanıcı adın"
+                  value={seyirUser}
+                  onChange={setSeyirUser}
+                />
+                <TextInput
+                  label="seyirTURK Şifre"
+                  type="password"
+                  placeholder="Şifren"
+                  value={seyirPass}
+                  onChange={setSeyirPass}
+                />
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Button
+                    label="seyirTURK ile Giriş Yap"
+                    variant="primary"
+                    size="sm"
+                    isLoading={seyirBusy}
+                    onClick={() => {
+                      if (!seyirUser.trim() || !seyirPass.trim()) {
+                        setSeyirMsg('Lütfen kullanıcı adı ve şifreni gir.');
+                        return;
+                      }
+                      setSeyirBusy(true);
+                      setSeyirMsg(null);
+                      void api
+                        .seyirTurkLogin(seyirUser, seyirPass)
+                        .then(res => {
+                          if (res.status) setSeyirStatus(res.status);
+                          if (res.ok) {
+                            setSeyirPass('');
+                            setSeyirMsg(
+                              res.status?.vipActive
+                                ? 'Giriş başarılı! Hdfilmcehennemi-2 (hdfilmcehennemi.nl) verileri yenileniyor.'
+                                : res.status?.lastError || 'Giriş yapıldı ancak VIP yetkisi görünmüyor.',
+                            );
+                          } else {
+                            setSeyirMsg(res.error || 'Giriş başarısız.');
+                          }
+                        })
+                        .catch(err => setSeyirMsg(errorText(err)))
+                        .finally(() => setSeyirBusy(false));
+                    }}
+                  />
+                  {seyirMsg && <Text type="supporting" color="secondary">{seyirMsg}</Text>}
+                </HStack>
+              </VStack>
+            )}
+          </VStack>
+          <VStack gap={2} paddingBlockStart={2}>
+            <Heading level={4}>HDFilmCehennemi.nl Doğrudan Erişim (VIP Olmadan)</Heading>
+            <Text type="supporting" color="secondary">
+              {hdfLiveStatus?.seyirTurkVip
+                ? 'Aktif kaynak: seyirTURK VIP · Hdfilmcehennemi-2 (hdfilmcehennemi.nl).'
+                : hdfLiveStatus?.hasCookie && !hdfLiveStatus.cfBlocked
+                  ? `Aktif kaynak: ${hdfLiveStatus.activeOrigin?.includes('.nl') ? 'hdfilmcehennemi.nl (doğrudan bağlı)' : 'hdfilmcehennemi.nl oturumu hazır (ilk yenilemede aktifleşir)'}.`
+                  : 'seyirTURK VIP hesabın yoksa hdfilmcehennemi.nl sitesini cihazından bir kez doğrulayabilirsin. Doğrulama yapılana kadar hdfilmcehennemi2.biz yedeği kesintisiz çalışır.'}
+            </Text>
+            {canUseNativeProviderVerification() && (
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Button
+                  label="Uygulama İçinde HDFilmCehennemi.nl Doğrula"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    openNativeProviderVerification('hdfilmcehennemi', 'https://www.hdfilmcehennemi.nl/');
+                    setHdfStatusMsg('Doğrulama penceresi açıldı. Site yüklenince oturum otomatik kaydedilir.');
+                  }}
+                />
+                {hdfLiveStatus?.hasCookie && (
+                  <Button
+                    label="Oturumu Temizle"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      clearNativeProviderSession('hdfilmcehennemi');
+                      void fetch('/api/ozgur/provider/cookie', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({providerId: 'hdfilmcehennemi', cookie: ''}),
+                      });
+                      setHdfCookie('');
+                      setHdfStatusMsg('HDFilmCehennemi.nl oturumu temizlendi; yedek kaynak aktif.');
+                    }}
+                  />
+                )}
+              </HStack>
+            )}
             <TextInput
-              label="HDFilmCehennemi Cookie (cf_clearance=...)"
+              label="Manuel Cookie (İsteğe Bağlı: cf_clearance=...)"
               placeholder="cf_clearance=..."
               value={hdfCookie}
               onChange={setHdfCookie}
             />
-            <HStack gap={2} vAlign="center">
+            <HStack gap={2} vAlign="center" wrap="wrap">
               <Button
                 label="HDFilmCehennemi Çerezini Kaydet"
                 variant="secondary"
@@ -452,11 +618,12 @@ export function SettingsDialog({
                     body: JSON.stringify({providerId: 'hdfilmcehennemi', cookie: hdfCookie}),
                   })
                     .then(r => r.json())
-                    .then(() =>
+                    .then(st => {
+                      setHdfLiveStatus(st);
                       setHdfStatusMsg(
-                        hdfCookie.trim() ? 'HDFilmCehennemi çerezi güncellendi.' : 'HDFilmCehennemi çerezi temizlendi.',
-                      ),
-                    )
+                        hdfCookie.trim() ? 'HDFilmCehennemi.nl çerezi kaydedildi.' : 'HDFilmCehennemi.nl çerezi temizlendi.',
+                      );
+                    })
                     .catch(err => setHdfStatusMsg(errorText(err)))
                     .finally(() => setHdfBusy(false));
                 }}

@@ -10,8 +10,136 @@ interface DownloadFileHandle {
   createWritable(): Promise<{write(data: Blob): Promise<void>; close(): Promise<void>}>;
 }
 
+interface DownloadDirectoryHandle {
+  name: string;
+  getFileHandle(name: string, options?: {create?: boolean}): Promise<DownloadFileHandle>;
+}
+
 interface SavePickerWindow extends Window {
   showSaveFilePicker?: (options: {suggestedName: string}) => Promise<DownloadFileHandle>;
+  showDirectoryPicker?: (options?: {mode?: 'read' | 'readwrite'}) => Promise<DownloadDirectoryHandle>;
+  OzgurceizleApp?: {
+    getDownloadFolder?: () => string;
+    pickDownloadFolder?: () => boolean;
+    resetDownloadFolder?: () => string;
+    saveDownloadToDevice?: (downloadId: string, filename: string) => string;
+  };
+}
+
+export interface DownloadFolderInfo {
+  label: string;
+  isCustom: boolean;
+  uri?: string;
+}
+
+const DEFAULT_FOLDER_INFO: DownloadFolderInfo = {
+  label: 'İndirilenler / OzgurceIzle (Varsayılan)',
+  isCustom: false,
+};
+
+let webDirectoryHandle: DownloadDirectoryHandle | null = null;
+const folderListeners = new Set<() => void>();
+
+function readAndroidFolder(): DownloadFolderInfo | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as SavePickerWindow).OzgurceizleApp;
+  if (!bridge?.getDownloadFolder) return null;
+  try {
+    const raw = bridge.getDownloadFolder();
+    const parsed = JSON.parse(raw) as Partial<DownloadFolderInfo>;
+    return {
+      label: parsed.label || DEFAULT_FOLDER_INFO.label,
+      isCustom: Boolean(parsed.isCustom),
+      uri: parsed.uri || '',
+    };
+  } catch {
+    return DEFAULT_FOLDER_INFO;
+  }
+}
+
+let currentFolder: DownloadFolderInfo =
+  readAndroidFolder() ?? {
+    label: 'Tarayıcı İndirilenler Klasörü (Varsayılan)',
+    isCustom: false,
+  };
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ozgur:download-folder-changed', ev => {
+    const detail = (ev as CustomEvent<Partial<DownloadFolderInfo>>).detail;
+    if (detail && typeof detail.label === 'string') {
+      currentFolder = {
+        label: detail.label,
+        isCustom: Boolean(detail.isCustom),
+        uri: detail.uri || '',
+      };
+    } else {
+      currentFolder = readAndroidFolder() ?? DEFAULT_FOLDER_INFO;
+    }
+    folderListeners.forEach(fn => fn());
+  });
+}
+
+export function getDownloadFolder(): DownloadFolderInfo {
+  const android = readAndroidFolder();
+  if (android && (android.label !== currentFolder.label || android.isCustom !== currentFolder.isCustom)) {
+    currentFolder = android;
+  }
+  return currentFolder;
+}
+
+export function canPickDownloadFolder(): boolean {
+  if (typeof window === 'undefined') return false;
+  const w = window as SavePickerWindow;
+  return Boolean(w.OzgurceizleApp?.pickDownloadFolder || w.showDirectoryPicker);
+}
+
+export async function pickDownloadFolder(): Promise<DownloadFolderInfo> {
+  const w = window as SavePickerWindow;
+  if (w.OzgurceizleApp?.pickDownloadFolder) {
+    w.OzgurceizleApp.pickDownloadFolder();
+    return getDownloadFolder();
+  }
+  if (w.showDirectoryPicker) {
+    const dir = await w.showDirectoryPicker({mode: 'readwrite'});
+    webDirectoryHandle = dir;
+    currentFolder = {label: dir.name || 'Seçili Klasör', isCustom: true};
+    folderListeners.forEach(fn => fn());
+    return currentFolder;
+  }
+  return currentFolder;
+}
+
+export function resetDownloadFolder(): DownloadFolderInfo {
+  const w = window as SavePickerWindow;
+  if (w.OzgurceizleApp?.resetDownloadFolder) {
+    try {
+      const parsed = JSON.parse(w.OzgurceizleApp.resetDownloadFolder()) as Partial<DownloadFolderInfo>;
+      currentFolder = {
+        label: parsed.label || DEFAULT_FOLDER_INFO.label,
+        isCustom: Boolean(parsed.isCustom),
+        uri: parsed.uri || '',
+      };
+    } catch {
+      currentFolder = DEFAULT_FOLDER_INFO;
+    }
+  } else {
+    webDirectoryHandle = null;
+    currentFolder = {label: 'Tarayıcı İndirilenler Klasörü (Varsayılan)', isCustom: false};
+  }
+  folderListeners.forEach(fn => fn());
+  return currentFolder;
+}
+
+export function useDownloadFolder(): DownloadFolderInfo {
+  return useSyncExternalStore(
+    fn => {
+      folderListeners.add(fn);
+      return () => {
+        folderListeners.delete(fn);
+      };
+    },
+    () => getDownloadFolder(),
+  );
 }
 
 const selectedSaveHandles = new Map<string, DownloadFileHandle>();
@@ -37,6 +165,7 @@ export interface DownloadItem {
   audioLabels?: string[];
   quality?: string | null;
   note?: string | null;
+  savedPath?: string | null;
   /** İndirme hızı (bayt/sn), indirilirken. */
   speedBps?: number;
   /** Tahmini kalan süre (sn), indirilirken. */
@@ -167,9 +296,11 @@ export async function startFastDownload(params: {
   referer?: string;
   quality?: string;
   connections?: number;
+  saveToDevice?: boolean;
 }): Promise<DownloadItem> {
   const {maxMb, deleteAfterWatch} = getDownloadSettings();
   const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const saveToDevice = params.saveToDevice ?? true;
   return invoke<DownloadItem>('download_start', {
     id,
     title: params.title,
@@ -177,11 +308,14 @@ export async function startFastDownload(params: {
     referer: params.referer || undefined,
     maxMb,
     deleteAfterWatch,
+    saveToDevice,
     connections: params.connections ?? 8,
     choice: {
       variantUrl: params.url,
+      referer: params.referer || undefined,
       quality: params.quality,
       connections: params.connections ?? 8,
+      saveToDevice,
     },
   });
 }
@@ -204,7 +338,12 @@ export function openDownloadsManager(autoSaveId?: string) {
 
 /** Save a destination chosen from the download confirmation click, before async work begins. */
 export async function requestDownloadSaveHandle(title: string, url: string): Promise<DownloadFileHandle | null> {
-  const picker = (window as SavePickerWindow).showSaveFilePicker;
+  const w = window as SavePickerWindow;
+  // On Android APK, native LocalServer saves directly to the configured SAF/Downloads folder.
+  if (w.OzgurceizleApp?.saveDownloadToDevice) return null;
+  // If user already chose a default directory handle on desktop web, skip per-file save picker.
+  if (webDirectoryHandle) return null;
+  const picker = w.showSaveFilePicker;
   if (!picker) return null;
 
   let sourceUrl = url;
@@ -259,6 +398,13 @@ export async function saveDownloadToDevice(id: string, title: string, extFallbac
       selectedSaveHandles.delete(id);
       throw error;
     }
+  }
+  if (webDirectoryHandle) {
+    const fileHandle = await webDirectoryHandle.getFileHandle(filename, {create: true});
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return;
   }
   const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');

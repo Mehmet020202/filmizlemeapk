@@ -79,6 +79,7 @@ export function SourcePicker({title, stream, isLoading, item, castStartAt = 0, o
         referer: choice.referer ?? fallbackVariant.referer,
         quality: choice.quality || fallbackVariant.quality,
         connections: choice.connections ?? 8,
+        saveToDevice: choice.saveToDevice ?? true,
       });
       attachDownloadSaveHandle(job.id, saveHandle);
       showToast({

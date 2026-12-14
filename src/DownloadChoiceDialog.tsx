@@ -12,12 +12,20 @@ import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {CheckboxList, CheckboxListItem} from '@astryxdesign/core/CheckboxList';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
+import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
-import {DownloadSimple} from '@phosphor-icons/react';
+import {DownloadSimple, FolderOpen} from '@phosphor-icons/react';
 
 import type {StreamVariant, SubtitleTrack} from './api';
 import {errorText, looksLikeHls} from './api';
-import {formatBytes, getDownloadOptions} from './downloads';
+import {
+  canPickDownloadFolder,
+  formatBytes,
+  getDownloadOptions,
+  pickDownloadFolder,
+  resetDownloadFolder,
+  useDownloadFolder,
+} from './downloads';
 import type {DownloadChoice, DownloadOptions} from './downloads';
 import {sourceDisplayName, visibleSite} from './sourceLabel';
 
@@ -75,6 +83,8 @@ export function DownloadChoiceDialog({
   const [saveToDevice, setSaveToDevice] = useState(true);
   const [audio, setAudio] = useState<string[]>([]);
   const [subs, setSubs] = useState<string[]>([]);
+  const folder = useDownloadFolder();
+  const folderPickerAvailable = canPickDownloadFolder();
 
   useEffect(() => {
     let cancelled = false;
@@ -233,13 +243,44 @@ export function DownloadChoiceDialog({
                   )}
 
                   <Switch
-                    label="İndirme bitince bilgisayara / cihaza otomatik kaydet"
-                    description="İndirmeyi başlatmadan önce kaydedilecek dosya konumunu seçersin."
+                    label="İndirme bitince cihaza otomatik kaydet"
+                    description="İndirme tamamlandığında dosya aşağıda seçilen varsayılan klasöre otomatik kaydedilir."
                     value={saveToDevice}
                     onChange={setSaveToDevice}
                   />
                 </VStack>
               )}
+
+              <Card padding={3}>
+                <VStack gap={2}>
+                  <HStack gap={2} vAlign="center">
+                    <Icon icon={FolderOpen} />
+                    <Text weight="semibold">Kaydedilecek Varsayılan Klasör</Text>
+                  </HStack>
+                  <Text type="supporting" color="secondary">
+                    {folder.label}
+                  </Text>
+                  {folderPickerAvailable && (
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="Varsayılan Klasör Seç"
+                        variant="secondary"
+                        size="sm"
+                        icon={<Icon icon={FolderOpen} />}
+                        onClick={() => void pickDownloadFolder().catch(() => undefined)}
+                      />
+                      {folder.isCustom && (
+                        <Button
+                          label="Varsayılana Dön"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => resetDownloadFolder()}
+                        />
+                      )}
+                    </HStack>
+                  )}
+                </VStack>
+              </Card>
             </VStack>
           </LayoutContent>
         }

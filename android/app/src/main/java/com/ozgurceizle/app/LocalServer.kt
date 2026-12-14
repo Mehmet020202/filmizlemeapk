@@ -2,6 +2,9 @@ package com.ozgurceizle.app
 
 import android.content.Context
 import android.os.Environment
+import okhttp3.Dispatcher
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,22 +18,31 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
-class LocalServer(private val context: Context) {
+class LocalServer(
+    private val context: Context,
+    private val onAutoSaveDownload: ((File, String, String) -> String?)? = null
+) {
     companion object {
         private const val CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -39,13 +51,82 @@ class LocalServer(private val context: Context) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
-    private val downloadPool = Executors.newFixedThreadPool(6)
+    private val downloadPool = Executors.newFixedThreadPool(4)
+    private val segmentPool = Executors.newFixedThreadPool(12)
     private val random = SecureRandom()
 
     var port: Int = 0
         private set
 
+    private val dohBootstrapClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    private val dnsCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+
+    private val dohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val lower = hostname.lowercase().trim()
+            if (lower == "localhost" || lower == "127.0.0.1" || lower == "1.1.1.1" || lower == "8.8.8.8" ||
+                Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(lower) || lower.contains(':')
+            ) {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val now = System.currentTimeMillis()
+            val cached = dnsCache[lower]
+            if (cached != null && now - cached.first < 10 * 60_000L && cached.second.isNotEmpty()) {
+                return cached.second
+            }
+            // Query Cloudflare 1.1.1.1 then Google 8.8.8.8 over HTTPS (bypasses ISP/BTK DNS blocks)
+            val endpoints = listOf(
+                "https://1.1.1.1/dns-query?name=${URLEncoder.encode(lower, "UTF-8")}&type=A",
+                "https://8.8.8.8/resolve?name=${URLEncoder.encode(lower, "UTF-8")}&type=A"
+            )
+            for (ep in endpoints) {
+                try {
+                    val req = Request.Builder()
+                        .url(ep)
+                        .header("Accept", "application/dns-json")
+                        .build()
+                    dohBootstrapClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use
+                        val body = resp.body?.string() ?: return@use
+                        val json = JSONObject(body)
+                        val answers = json.optJSONArray("Answer") ?: return@use
+                        val ips = ArrayList<InetAddress>()
+                        for (i in 0 until answers.length()) {
+                            val ans = answers.optJSONObject(i) ?: continue
+                            if (ans.optInt("type", 0) == 1) {
+                                val data = ans.optString("data", "").trim()
+                                if (data.isNotEmpty()) {
+                                    try {
+                                        ips.add(InetAddress.getByName(data))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        }
+                        if (ips.isNotEmpty()) {
+                            dnsCache[lower] = now to ips
+                            return ips
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
+
+    private fun createDispatcher(): Dispatcher = Dispatcher().apply {
+        maxRequests = 128
+        maxRequestsPerHost = 32
+    }
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(dohDns)
+        .dispatcher(createDispatcher())
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(18, TimeUnit.SECONDS)
         .writeTimeout(18, TimeUnit.SECONDS)
@@ -59,9 +140,11 @@ class LocalServer(private val context: Context) {
         .build()
 
     private val streamClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(dohDns)
+        .dispatcher(createDispatcher())
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .writeTimeout(40, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -70,6 +153,8 @@ class LocalServer(private val context: Context) {
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         File(base, "ozgur-offline").apply { mkdirs() }
     }
+
+    private val indexFile: File by lazy { File(downloadDir, "downloads-index.json") }
 
     private data class RemoteSession(
         val pin: String,
@@ -96,8 +181,9 @@ class LocalServer(private val context: Context) {
     private class DownloadEntry(
         val id: String,
         val title: String,
-        val file: File,
+        @Volatile var file: File,
         val deleteAfterWatch: Boolean,
+        val saveToDevice: Boolean,
         val quality: String?,
         @Volatile var connections: Int,
         val createdAt: Long = System.currentTimeMillis(),
@@ -106,9 +192,11 @@ class LocalServer(private val context: Context) {
         @Volatile var totalBytes: Long? = null,
         @Volatile var totalSegments: Int = 1,
         @Volatile var completedSegments: Int = 0,
+        @Volatile var chunkProgress: DoubleArray = DoubleArray(0),
         @Volatile var progress: Double = 0.0,
         @Volatile var error: String? = null,
         @Volatile var note: String? = null,
+        @Volatile var savedPath: String? = null,
         @Volatile var speedBps: Double = 0.0,
         @Volatile var etaSec: Long? = null,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
@@ -124,6 +212,10 @@ class LocalServer(private val context: Context) {
     private var transferCode: String? = null
     @Volatile
     private var transferPayload: String? = null
+
+    init {
+        loadSavedDownloadsIndex()
+    }
 
     fun start(): Int {
         if (running.getAndSet(true)) return port
@@ -152,11 +244,62 @@ class LocalServer(private val context: Context) {
         }
         pool.shutdownNow()
         downloadPool.shutdownNow()
+        segmentPool.shutdownNow()
     }
 
     fun getDownloadFile(id: String): File? {
         val entry = downloadJobs[id] ?: return null
         return if (entry.file.exists()) entry.file else null
+    }
+
+    @Synchronized
+    private fun saveDownloadsIndex() {
+        try {
+            val arr = JSONArray()
+            for (entry in downloadJobs.values.sortedByDescending { it.createdAt }) {
+                if (entry.status == "completed" && entry.file.exists()) {
+                    arr.put(serializeJob(entry))
+                }
+            }
+            indexFile.writeText(arr.toString(), StandardCharsets.UTF_8)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadSavedDownloadsIndex() {
+        try {
+            if (!indexFile.exists()) return
+            val arr = JSONArray(indexFile.readText(StandardCharsets.UTF_8))
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
+                val filePath = o.optString("filePath", "")
+                if (filePath.isBlank()) continue
+                val file = File(filePath)
+                if (!file.exists()) continue
+                val entry = DownloadEntry(
+                    id = id,
+                    title = o.optString("title", "Video"),
+                    file = file,
+                    deleteAfterWatch = o.optBoolean("deleteAfterWatch", false),
+                    saveToDevice = true,
+                    quality = o.optString("quality", "").takeIf { it.isNotBlank() },
+                    connections = o.optInt("connections", 4),
+                    createdAt = o.optLong("createdAt", file.lastModified()),
+                    status = "completed",
+                    bytesDownloaded = file.length(),
+                    totalBytes = file.length(),
+                    totalSegments = o.optInt("totalSegments", 1),
+                    completedSegments = o.optInt("totalSegments", 1),
+                    progress = 1.0,
+                    note = o.optString("note", "").takeIf { it.isNotBlank() },
+                    savedPath = o.optString("savedPath", "").takeIf { it.isNotBlank() }
+                )
+                downloadJobs[id] = entry
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun getLanIpAddress(): String {
@@ -375,7 +518,16 @@ class LocalServer(private val context: Context) {
                 }
             }
 
-            val client = if (followRedirects) httpClient else noRedirectClient
+            val baseClient = if (followRedirects) httpClient else noRedirectClient
+            val reqTimeoutMs = payload.optLong("timeoutMs", 18000L).coerceIn(4000L, 35000L)
+            val client = if (reqTimeoutMs > 18000L) {
+                baseClient.newBuilder()
+                    .readTimeout(reqTimeoutMs, TimeUnit.MILLISECONDS)
+                    .writeTimeout(reqTimeoutMs, TimeUnit.MILLISECONDS)
+                    .build()
+            } else {
+                baseClient
+            }
             client.newCall(rb.build()).execute().use { resp ->
                 val respHeaders = JSONObject()
                 val multi = resp.headers.toMultimap()
@@ -398,22 +550,33 @@ class LocalServer(private val context: Context) {
         }
     }
 
-    private fun buildUpstreamRequest(url: String, ref: String, rangeHeader: String? = null): Request {
+    private fun buildUpstreamRequest(
+        url: String,
+        ref: String,
+        rangeHeader: String? = null,
+        includeOrigin: Boolean = true,
+        cookie: String = ""
+    ): Request {
         val rb = Request.Builder()
             .url(url)
             .header("User-Agent", CHROME_UA)
             .header("Accept", "*/*")
         if (ref.startsWith("http://") || ref.startsWith("https://")) {
             rb.header("Referer", ref)
-            try {
-                val u = URI(ref)
-                val origin = buildString {
-                    append(u.scheme).append("://").append(u.host)
-                    if (u.port > 0) append(":").append(u.port)
+            if (includeOrigin) {
+                try {
+                    val u = URI(ref)
+                    val origin = buildString {
+                        append(u.scheme).append("://").append(u.host)
+                        if (u.port > 0) append(":").append(u.port)
+                    }
+                    rb.header("Origin", origin)
+                } catch (_: Exception) {
                 }
-                rb.header("Origin", origin)
-            } catch (_: Exception) {
             }
+        }
+        if (cookie.isNotBlank()) {
+            rb.header("Cookie", cookie)
         }
         if (!rangeHeader.isNullOrBlank()) {
             rb.header("Range", rangeHeader)
@@ -421,14 +584,102 @@ class LocalServer(private val context: Context) {
         return rb.build()
     }
 
-    private fun rewriteHlsPlaylist(body: String, baseUrl: String, ref: String): String {
+    private fun resolveUrlSafe(baseUrl: String, relative: String): String {
+        val clean = relative.trim()
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        if (clean.startsWith("//")) {
+            val scheme = if (baseUrl.startsWith("http://")) "http:" else "https:"
+            return "$scheme$clean"
+        }
+        val okResolved = baseUrl.toHttpUrlOrNull()?.resolve(clean)?.toString()
+        if (!okResolved.isNullOrBlank()) return okResolved
+        return try {
+            URI(baseUrl).resolve(clean).toString()
+        } catch (_: Exception) {
+            clean
+        }
+    }
+
+    private fun wrapProxyTarget(targetUrl: String, ref: String, ck: String): String {
+        if (ref.isBlank() && ck.isBlank()) return targetUrl
+        val sb = StringBuilder("/api/ozgur/hls-proxy?")
+        if (ref.isNotBlank()) sb.append("ref=").append(URLEncoder.encode(ref, "UTF-8")).append("&")
+        if (ck.isNotBlank()) sb.append("ck=").append(URLEncoder.encode(ck, "UTF-8")).append("&")
+        sb.append("url=").append(URLEncoder.encode(targetUrl, "UTF-8"))
+        return sb.toString()
+    }
+
+    private fun fetchBytesWithRetry(url: String, ref: String, retries: Int = 5, cookie: String = ""): ByteArray {
+        var lastErr: Exception? = null
+        val maxAttempts = retries.coerceAtLeast(1)
+        for (attempt in 0 until maxAttempts) {
+            val useRef = if (attempt == maxAttempts - 1 && maxAttempts >= 4) "" else ref
+            val includeOrigin = useRef.isNotBlank() && (attempt % 2 == 0)
+            try {
+                streamClient.newCall(buildUpstreamRequest(url, useRef, null, includeOrigin, cookie)).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        if (bytes.isNotEmpty()) return bytes
+                        lastErr = RuntimeException("Boş segment yanıtı")
+                    } else {
+                        lastErr = RuntimeException("HTTP ${resp.code}")
+                    }
+                }
+            } catch (e: Exception) {
+                lastErr = e
+            }
+            if (attempt + 1 < maxAttempts) {
+                try {
+                    val delayMs = when (attempt) {
+                        0 -> 350L
+                        1 -> 750L
+                        2 -> 1400L
+                        else -> 2200L
+                    }
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    throw RuntimeException("İptal edildi")
+                }
+            }
+        }
+        throw lastErr ?: RuntimeException("Veri indirilemedi")
+    }
+
+    private fun fetchTextWithRetry(url: String, ref: String, cookie: String = ""): Pair<String, String> {
+        var lastErr: Exception? = null
+        val strategies = listOf(
+            Triple(ref, true, cookie),
+            Triple(ref, false, cookie),
+            Triple("", false, cookie)
+        )
+        for ((useRef, includeOrigin, ck) in strategies) {
+            try {
+                httpClient.newCall(buildUpstreamRequest(url, useRef, null, includeOrigin, ck)).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val finalUrl = resp.request.url.toString()
+                        val text = resp.body?.string() ?: ""
+                        return finalUrl to text
+                    }
+                    lastErr = RuntimeException("HTTP ${resp.code}")
+                }
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        throw lastErr ?: RuntimeException("İçerik alınamadı")
+    }
+
+    private fun rewriteHlsPlaylist(body: String, baseUrl: String, ref: String, ck: String = ""): String {
         fun wrap(rawRef: String): String {
             return try {
-                val abs = URI(baseUrl).resolve(rawRef).toString()
+                val abs = resolveUrlSafe(baseUrl, rawRef)
                 if (!abs.startsWith("http://") && !abs.startsWith("https://")) return rawRef
                 val sb = StringBuilder("/api/ozgur/hls-proxy?")
                 if (ref.isNotBlank()) {
                     sb.append("ref=").append(URLEncoder.encode(ref, "UTF-8")).append("&")
+                }
+                if (ck.isNotBlank()) {
+                    sb.append("ck=").append(URLEncoder.encode(ck, "UTF-8")).append("&")
                 }
                 sb.append("url=").append(URLEncoder.encode(abs, "UTF-8"))
                 sb.toString()
@@ -451,12 +702,13 @@ class LocalServer(private val context: Context) {
     private fun handleHlsProxy(req: HttpRequest, out: OutputStream) {
         val target = req.query["url"]?.trim() ?: ""
         val ref = req.query["ref"]?.trim() ?: ""
+        val ck = req.query["ck"]?.trim() ?: ""
         if (!target.startsWith("http://") && !target.startsWith("https://")) {
             sendText(out, 400, "Geçersiz akış adresi")
             return
         }
         try {
-            val upReq = buildUpstreamRequest(target, ref, req.headers["range"])
+            val upReq = buildUpstreamRequest(target, ref, req.headers["range"], true, ck)
             streamClient.newCall(upReq).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
                     sendText(out, resp.code, "Kaynak sunucu yanıt vermedi")
@@ -464,11 +716,11 @@ class LocalServer(private val context: Context) {
                 }
                 val ct = (resp.header("Content-Type") ?: "").lowercase()
                 val looksPlaylist = ct.contains("mpegurl") || ct.startsWith("text/") ||
-                    Regex("""\.(?:m3u8|txt)(?:$|\?)""", RegexOption.IGNORE_CASE).containsMatchIn(target)
+                    Regex("""\.(?:m3u8|txt)(?:$|\?)|/w/""", RegexOption.IGNORE_CASE).containsMatchIn(target)
                 if (looksPlaylist) {
                     val rawText = resp.body?.string() ?: ""
                     if (rawText.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
-                        val rewritten = rewriteHlsPlaylist(rawText, resp.request.url.toString(), ref)
+                        val rewritten = rewriteHlsPlaylist(rawText, resp.request.url.toString(), ref, ck)
                         val bytes = rewritten.toByteArray(StandardCharsets.UTF_8)
                         sendResponse(
                             out, 200, "application/vnd.apple.mpegurl; charset=utf-8", bytes,
@@ -530,27 +782,38 @@ class LocalServer(private val context: Context) {
         }
     }
 
-    // ── Downloads ──
+    // ── Downloads Engine ──
 
-    private fun unwrapTarget(rawUrl: String, rawRef: String?): Pair<String, String> {
+    private fun unwrapTarget(rawUrl: String, rawRef: String?): Triple<String, String, String> {
         var url = rawUrl.trim()
         var ref = rawRef?.trim() ?: ""
-        if (url.startsWith("/api/ozgur/hls-proxy?")) {
-            val q = url.substringAfter("?")
-            for (pair in q.split('&')) {
-                val eq = pair.indexOf('=')
-                if (eq <= 0) continue
-                val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
-                if (k == "url" && v.isNotBlank()) url = v
-                if (k == "ref" && ref.isBlank()) ref = v
+        var ck = ""
+        val markers = listOf("/api/ozgur/hls-proxy?", "/api/ozgur/proxy?")
+        for (marker in markers) {
+            val proxyIdx = url.indexOf(marker)
+            if (proxyIdx >= 0) {
+                val q = url.substring(proxyIdx + marker.length)
+                for (pair in q.split('&')) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = try { URLDecoder.decode(pair.substring(0, eq), "UTF-8") } catch (_: Exception) { pair.substring(0, eq) }
+                    val v = try { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") } catch (_: Exception) { pair.substring(eq + 1) }
+                    if (k == "url" && v.isNotBlank()) url = v
+                    if (k == "ref" && ref.isBlank()) ref = v
+                    if (k == "ck" && v.isNotBlank()) ck = v
+                }
+                break
             }
         }
-        return url to ref
+        return Triple(url, ref, ck)
     }
 
-    private fun isHlsUrl(url: String): Boolean {
-        return Regex("""\.m3u8(?:$|\?)|/master\.txt(?:$|\?)""", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    private fun looksLikeDirectVideoUrl(url: String): Boolean {
+        return Regex("""\.(?:mp4|m4v|mkv|webm|mov|avi)(?:$|[?#])""", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    }
+
+    private fun looksLikeHlsUrl(url: String): Boolean {
+        return Regex("""\.m3u8(?:$|[?#])|/master\.txt(?:$|[?#])|/(?:mn|m3|hls|w)/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
     }
 
     private fun sanitizeFilename(title: String, ext: String): String {
@@ -558,15 +821,107 @@ class LocalServer(private val context: Context) {
         return "${clean.ifEmpty { "ozgurceizle-video" }}.$ext"
     }
 
+    private data class HlsSegment(
+        val url: String,
+        val keyUrl: String?,
+        val ivHex: String?,
+        val sequence: Int
+    )
+
+    private data class ParsedHls(
+        val variants: List<Triple<String, String, Int?>>,
+        val segments: List<HlsSegment>,
+        val initMapUrl: String?
+    )
+
+    private fun parseM3u8Content(baseUrl: String, rawText: String): ParsedHls {
+        val lines = rawText.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }
+        val variants = ArrayList<Triple<String, String, Int?>>()
+        val segments = ArrayList<HlsSegment>()
+        var initMapUrl: String? = null
+        var currentKeyUrl: String? = null
+        var currentIvHex: String? = null
+        var mediaSeq = 0
+        var segIdx = 0
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            when {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    mediaSeq = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                }
+                line.startsWith("#EXT-X-MAP:") -> {
+                    val uriM = Regex("""URI="([^"]+)"""").find(line)
+                    if (uriM != null) {
+                        initMapUrl = resolveUrlSafe(baseUrl, uriM.groupValues[1])
+                    }
+                }
+                line.startsWith("#EXT-X-KEY:") -> {
+                    val method = Regex("""METHOD=([^,\s]+)""").find(line)?.groupValues?.get(1)?.uppercase() ?: "NONE"
+                    if (method == "NONE") {
+                        currentKeyUrl = null
+                        currentIvHex = null
+                    } else if (method == "AES-128") {
+                        val uriM = Regex("""URI="([^"]+)"""").find(line)
+                        currentKeyUrl = uriM?.groupValues?.get(1)?.let { resolveUrlSafe(baseUrl, it) }
+                        currentIvHex = Regex("""IV=0[xX]([0-9a-fA-F]+)""").find(line)?.groupValues?.get(1)
+                    }
+                }
+                line.startsWith("#EXT-X-STREAM-INF:") -> {
+                    if (i + 1 < lines.size && !lines[i + 1].startsWith("#")) {
+                        val nextUrl = resolveUrlSafe(baseUrl, lines[i + 1])
+                        val bw = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                        val h = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.toIntOrNull()
+                        val label = when {
+                            h != null -> "${h}p HLS"
+                            bw > 0 -> "${(bw / 1000)} kbps HLS"
+                            else -> "HLS Akışı"
+                        }
+                        variants.add(Triple(nextUrl, label, h))
+                        i += 2
+                        continue
+                    }
+                }
+                !line.startsWith("#") -> {
+                    val segUrl = resolveUrlSafe(baseUrl, line)
+                    segments.add(HlsSegment(segUrl, currentKeyUrl, currentIvHex, mediaSeq + segIdx))
+                    segIdx++
+                }
+            }
+            i++
+        }
+        variants.sortByDescending { it.third ?: 0 }
+        return ParsedHls(variants, segments, initMapUrl)
+    }
+
+    private fun decryptAes128(data: ByteArray, key: ByteArray, ivHex: String?, seq: Int): ByteArray {
+        val iv = ByteArray(16)
+        if (!ivHex.isNullOrBlank()) {
+            val padded = ivHex.padStart(32, '0').takeLast(32)
+            for (i in 0 until 16) {
+                iv[i] = padded.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        } else {
+            val bb = ByteBuffer.allocate(16)
+            bb.putLong(0L)
+            bb.putLong(seq.toLong())
+            System.arraycopy(bb.array(), 0, iv, 0, 16)
+        }
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+        return cipher.doFinal(data)
+    }
+
     private fun handleFastDownload(req: HttpRequest, out: OutputStream) {
-        val (targetUrl, ref) = unwrapTarget(req.query["url"] ?: "", req.query["referer"])
+        val (targetUrl, ref, ck) = unwrapTarget(req.query["url"] ?: "", req.query["referer"])
         val title = req.query["title"]?.trim().orEmpty().ifEmpty { "ozgurceizle-video" }
         if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
             sendText(out, 400, "Geçersiz indirme bağlantısı")
             return
         }
         try {
-            val upReq = buildUpstreamRequest(targetUrl, ref)
+            val upReq = buildUpstreamRequest(targetUrl, ref, null, true, ck)
             streamClient.newCall(upReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     sendText(out, resp.code, "Kaynak dosya açılamadı")
@@ -587,16 +942,17 @@ class LocalServer(private val context: Context) {
     private fun handleDownloadOptions(req: HttpRequest, out: OutputStream) {
         try {
             val body = JSONObject(String(req.body, StandardCharsets.UTF_8))
-            val (url, ref) = unwrapTarget(body.optString("url", ""), body.optString("referer", ""))
+            val (url, ref, ck) = unwrapTarget(body.optString("url", ""), body.optString("referer", ""))
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 sendText(out, 400, "Geçersiz adres")
                 return
             }
-            if (!isHlsUrl(url)) {
+
+            if (looksLikeDirectVideoUrl(url)) {
                 var sizeBytes: Long? = null
                 var acceptRanges = false
                 try {
-                    httpClient.newCall(buildUpstreamRequest(url, ref, "bytes=0-0")).execute().use { resp ->
+                    httpClient.newCall(buildUpstreamRequest(url, ref, "bytes=0-0", true, ck)).execute().use { resp ->
                         if (resp.code == 206) {
                             acceptRanges = true
                             val cr = resp.header("Content-Range") ?: ""
@@ -608,7 +964,7 @@ class LocalServer(private val context: Context) {
                 } catch (_: Exception) {
                 }
                 val variant = JSONObject()
-                    .put("url", url)
+                    .put("url", wrapProxyTarget(url, ref, ck))
                     .put("label", if (acceptRanges) "Doğrudan Video (MP4 · Hızlı İndirme)" else "Doğrudan Video (MP4)")
                     .put("height", 1080)
                     .put("bandwidth", 0)
@@ -623,51 +979,73 @@ class LocalServer(private val context: Context) {
                 return
             }
 
+            // Probe as HLS (handles .m3u8, master.txt, AND extensionless HLS playlists)
             val variants = JSONArray()
+            var isHls = looksLikeHlsUrl(url)
             try {
-                httpClient.newCall(buildUpstreamRequest(url, ref)).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val lines = (resp.body?.string() ?: "").split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }
-                        var i = 0
-                        while (i < lines.size) {
-                            val line = lines[i]
-                            if (line.startsWith("#EXT-X-STREAM-INF:") && i + 1 < lines.size && !lines[i + 1].startsWith("#")) {
-                                val nextUrl = URI(url).resolve(lines[i + 1]).toString()
-                                val bw = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                                val h = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.toIntOrNull()
-                                variants.put(
-                                    JSONObject()
-                                        .put("url", nextUrl)
-                                        .put("label", if (h != null) "${h}p HLS" else "HLS Akışı")
-                                        .put("height", h ?: JSONObject.NULL)
-                                        .put("bandwidth", bw)
-                                )
-                                i += 2
-                                continue
-                            }
-                            i++
-                        }
+                val (finalUrl, text) = fetchTextWithRetry(url, ref, ck)
+                if (text.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
+                    isHls = true
+                    val parsed = parseM3u8Content(finalUrl, text)
+                    for ((vUrl, vLabel, vHeight) in parsed.variants) {
+                        val wrappedUrl = wrapProxyTarget(vUrl, ref, ck)
+                        variants.put(
+                            JSONObject()
+                                .put("url", wrappedUrl)
+                                .put("label", vLabel)
+                                .put("height", vHeight ?: JSONObject.NULL)
+                                .put("bandwidth", 0)
+                        )
                     }
                 }
             } catch (_: Exception) {
             }
-            if (variants.length() == 0) {
-                variants.put(JSONObject().put("url", url).put("label", "Varsayılan HLS").put("height", 1080).put("bandwidth", 0))
+
+            if (isHls) {
+                if (variants.length() == 0) {
+                    variants.put(
+                        JSONObject()
+                            .put("url", wrapProxyTarget(url, ref, ck))
+                            .put("label", "Varsayılan HLS (Paralel Parça)")
+                            .put("height", 1080)
+                            .put("bandwidth", 0)
+                    )
+                }
+                val res = JSONObject()
+                    .put("kind", "hls")
+                    .put("sizeBytes", JSONObject.NULL)
+                    .put("acceptRanges", true)
+                    .put("variants", variants)
+                    .put("audio", JSONArray())
+                    .put("subtitles", JSONArray())
+                sendJson(out, 200, res.toString())
+                return
             }
-            val res = JSONObject()
-                .put("kind", "hls")
-                .put("sizeBytes", JSONObject.NULL)
-                .put("acceptRanges", true)
-                .put("variants", variants)
-                .put("audio", JSONArray())
-                .put("subtitles", JSONArray())
-            sendJson(out, 200, res.toString())
+
+            val fallbackVariant = JSONObject()
+                .put("url", wrapProxyTarget(url, ref, ck))
+                .put("label", "Doğrudan Video")
+                .put("height", 1080)
+                .put("bandwidth", 0)
+            sendJson(
+                out, 200,
+                JSONObject()
+                    .put("kind", "file")
+                    .put("sizeBytes", JSONObject.NULL)
+                    .put("acceptRanges", false)
+                    .put("variants", JSONArray().put(fallbackVariant))
+                    .put("audio", JSONArray())
+                    .put("subtitles", JSONArray())
+                    .toString()
+            )
         } catch (e: Exception) {
             sendText(out, 500, e.message ?: "Seçenekler alınamadı")
         }
     }
 
     private fun serializeJob(e: DownloadEntry): JSONObject {
+        val cpArr = JSONArray()
+        for (v in e.chunkProgress) cpArr.put(v)
         return JSONObject()
             .put("id", e.id)
             .put("title", e.title)
@@ -680,12 +1058,14 @@ class LocalServer(private val context: Context) {
             .put("totalSegments", e.totalSegments)
             .put("completedSegments", e.completedSegments)
             .put("connections", e.connections)
+            .put("chunkProgress", cpArr)
             .put("progress", e.progress)
             .put("deleteAfterWatch", e.deleteAfterWatch)
             .put("error", e.error ?: JSONObject.NULL)
             .put("createdAt", e.createdAt)
             .put("quality", e.quality ?: JSONObject.NULL)
             .put("note", e.note ?: JSONObject.NULL)
+            .put("savedPath", e.savedPath ?: JSONObject.NULL)
             .put("speedBps", e.speedBps)
             .put("etaSec", e.etaSec ?: JSONObject.NULL)
     }
@@ -710,44 +1090,72 @@ class LocalServer(private val context: Context) {
         }
     }
 
-    private fun resolveHlsSegments(url: String, ref: String): List<String> {
-        fun parse(m3uUrl: String): Pair<List<String>, List<String>> {
-            val text = httpClient.newCall(buildUpstreamRequest(m3uUrl, ref)).execute().use { resp ->
-                if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                resp.body?.string() ?: ""
-            }
-            val lines = text.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }
-            val variants = ArrayList<String>()
-            val segs = ArrayList<String>()
-            var i = 0
-            while (i < lines.size) {
-                val l = lines[i]
-                if (l.startsWith("#EXT-X-STREAM-INF:") && i + 1 < lines.size && !lines[i + 1].startsWith("#")) {
-                    variants.add(URI(m3uUrl).resolve(lines[i + 1]).toString())
-                    i += 2
-                    continue
-                } else if (!l.startsWith("#")) {
-                    segs.add(URI(m3uUrl).resolve(l).toString())
+    private fun resolveHlsPlan(url: String, ref: String, ck: String = ""): Pair<List<HlsSegment>, String?> {
+        val (firstFinal, firstText) = fetchTextWithRetry(url, ref, ck)
+        if (!firstText.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
+            throw RuntimeException("Geçerli HLS oynatma listesi alınamadı")
+        }
+        val first = parseM3u8Content(firstFinal, firstText)
+        if (first.variants.isNotEmpty()) {
+            var lastErr: Exception? = null
+            for ((vUrl, _, _) in first.variants) {
+                try {
+                    val (secFinal, secText) = fetchTextWithRetry(vUrl, ref, ck)
+                    if (secText.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
+                        val second = parseM3u8Content(secFinal, secText)
+                        if (second.segments.isNotEmpty()) return second.segments to second.initMapUrl
+                    }
+                } catch (e: Exception) {
+                    lastErr = e
                 }
-                i++
             }
-            return variants to segs
+            if (first.segments.isEmpty()) throw lastErr ?: RuntimeException("HLS kalite akışı açılamadı")
         }
-        val (variants, segs) = parse(url)
-        if (variants.isNotEmpty()) {
-            val (_, subSegs) = parse(variants.first())
-            if (subSegs.isNotEmpty()) return subSegs
+        return first.segments to first.initMapUrl
+    }
+
+    private fun detectIfPlaylist(url: String, ref: String, ck: String = ""): Boolean {
+        if (looksLikeDirectVideoUrl(url)) return false
+        if (looksLikeHlsUrl(url)) return true
+        val attempts = listOf(
+            Pair("bytes=0-256", true),
+            Pair("bytes=0-256", false),
+            Pair(null, true),
+            Pair(null, false)
+        )
+        for ((rangeHdr, includeOrigin) in attempts) {
+            try {
+                httpClient.newCall(buildUpstreamRequest(url, ref, rangeHdr, includeOrigin, ck)).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) return@use
+                    val ct = (resp.header("Content-Type") ?: "").lowercase()
+                    if (ct.contains("mpegurl")) return true
+                    if (ct.startsWith("video/") && !ct.contains("mp2t")) return false
+                    val stream = resp.body?.byteStream() ?: return@use
+                    val buf = ByteArray(256)
+                    val n = stream.read(buf)
+                    if (n > 0) {
+                        val head = String(buf, 0, n, StandardCharsets.UTF_8)
+                        return head.trimStart().startsWith("#EXTM3U", ignoreCase = true)
+                    }
+                }
+            } catch (_: Exception) {
+            }
         }
-        return segs
+        return false
     }
 
     private fun handleDownloadStart(req: HttpRequest, out: OutputStream) {
         try {
             val body = JSONObject(String(req.body, StandardCharsets.UTF_8))
             val choice = body.optJSONObject("choice")
-            val rawUrl = choice?.optString("variantUrl", "")?.takeIf { it.isNotBlank() } ?: body.optString("url", "")
-            val rawRef = choice?.optString("referer", "")?.takeIf { it.isNotBlank() } ?: body.optString("referer", "")
-            val (targetUrl, ref) = unwrapTarget(rawUrl, rawRef)
+            val bodyUrl = body.optString("url", "")
+            val bodyRef = body.optString("referer", "")
+            val rawUrl = choice?.optString("variantUrl", "")?.takeIf { it.isNotBlank() } ?: bodyUrl
+            val rawRef = choice?.optString("referer", "")?.takeIf { it.isNotBlank() } ?: bodyRef
+            val (targetUrl, unwrappedRef, unwrappedCk) = unwrapTarget(rawUrl, rawRef)
+            val (_, fallbackRef, fallbackCk) = unwrapTarget(bodyUrl, bodyRef)
+            val ref = unwrappedRef.ifBlank { fallbackRef }
+            val ck = unwrappedCk.ifBlank { fallbackCk }
             if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
                 sendText(out, 400, "Geçersiz akış adresi")
                 return
@@ -755,81 +1163,182 @@ class LocalServer(private val context: Context) {
 
             val id = body.optString("id", "").ifBlank { "dl-${System.currentTimeMillis()}" }
             val title = body.optString("title", "Video").ifBlank { "Video" }
-            val isHls = isHlsUrl(targetUrl)
-            val ext = if (isHls) "ts" else Regex("""\.([a-z0-9]{2,5})(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+            val saveToDevice = choice?.optBoolean("saveToDevice", body.optBoolean("saveToDevice", true))
+                ?: body.optBoolean("saveToDevice", true)
+            val initialHlsGuess = looksLikeHlsUrl(targetUrl)
+            val extGuess = if (initialHlsGuess) "ts" else Regex("""\.([a-z0-9]{2,5})(?:[?#]|$)""", RegexOption.IGNORE_CASE)
                 .find(targetUrl)?.groupValues?.get(1)?.lowercase() ?: "mp4"
-            val outFile = File(downloadDir, "$id.$ext")
-            val conns = (choice?.optInt("connections", 0)?.takeIf { it > 0 } ?: body.optInt("connections", 4)).coerceIn(2, 8)
+            val initialFile = File(downloadDir, "$id.$extGuess")
+            val conns = (choice?.optInt("connections", 0)?.takeIf { it > 0 } ?: body.optInt("connections", 6)).coerceIn(2, 6)
             val quality = choice?.optString("quality", "")?.takeIf { it.isNotBlank() }
 
             val entry = DownloadEntry(
                 id = id,
                 title = title,
-                file = outFile,
+                file = initialFile,
                 deleteAfterWatch = body.optBoolean("deleteAfterWatch", false),
+                saveToDevice = saveToDevice,
                 quality = quality,
                 connections = conns,
-                note = if (isHls) "Android HLS Motoru • ${conns}x parça" else "Android Hızlı İndirme Motoru"
+                chunkProgress = DoubleArray(conns) { 0.0 },
+                note = "Bağlanıyor (${conns}x bağlantı)…"
             )
             downloadJobs[id] = entry
 
             downloadPool.execute {
                 try {
-                    if (!isHls) {
-                        streamClient.newCall(buildUpstreamRequest(targetUrl, ref)).execute().use { resp ->
-                            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                            val total = resp.header("Content-Length")?.toLongOrNull()
-                            entry.totalBytes = total
-                            val input = resp.body?.byteStream() ?: throw RuntimeException("Boş yanıt")
-                            FileOutputStream(outFile).use { fos ->
-                                val buf = ByteArray(65536)
-                                while (!entry.cancelled.get()) {
-                                    val n = input.read(buf)
-                                    if (n <= 0) break
-                                    fos.write(buf, 0, n)
-                                    entry.bytesDownloaded += n
-                                    entry.progress = if (total != null && total > 0) {
-                                        (entry.bytesDownloaded.toDouble() / total).coerceAtMost(0.995)
-                                    } else 0.5
+                    downloadDir.mkdirs()
+                    val isHls = detectIfPlaylist(targetUrl, ref, ck)
+                    if (isHls) {
+                        val tsFile = File(downloadDir, "$id.ts")
+                        entry.file = tsFile
+                        entry.note = "HLS akışı çözümleniyor…"
+                        val (segments, initMapUrl) = resolveHlsPlan(targetUrl, ref, ck)
+                        if (segments.isEmpty()) throw RuntimeException("HLS parçası bulunamadı")
+                        entry.totalSegments = segments.size
+                        entry.note = "Paralel HLS Motoru • ${conns}x bağlantı"
+
+                        val keyCache = HashMap<String, ByteArray>()
+                        FileOutputStream(tsFile).use { fos ->
+                            if (!initMapUrl.isNullOrBlank()) {
+                                val initBytes = fetchBytesWithRetry(initMapUrl, ref, 3, ck)
+                                fos.write(initBytes)
+                                entry.bytesDownloaded += initBytes.size
+                            }
+
+                            var offset = 0
+                            while (offset < segments.size && !entry.cancelled.get()) {
+                                val batchEnd = minOf(segments.size, offset + conns)
+                                val batch = segments.subList(offset, batchEnd)
+
+                                // Pre-fetch any AES-128 keys needed for this batch
+                                for (seg in batch) {
+                                    val kUrl = seg.keyUrl ?: continue
+                                    if (!keyCache.containsKey(kUrl)) {
+                                        keyCache[kUrl] = fetchBytesWithRetry(kUrl, ref, 3, ck)
+                                    }
+                                }
+
+                                val tasks = batch.map { seg ->
+                                    Callable<ByteArray> {
+                                        if (entry.cancelled.get()) throw RuntimeException("İptal edildi")
+                                        val raw = fetchBytesWithRetry(seg.url, ref, 5, ck)
+                                        val kUrl = seg.keyUrl
+                                        if (kUrl != null) {
+                                            val keyBytes = keyCache[kUrl]
+                                            if (keyBytes != null && keyBytes.size == 16) {
+                                                decryptAes128(raw, keyBytes, seg.ivHex, seg.sequence)
+                                            } else raw
+                                        } else raw
+                                    }
+                                }
+
+                                val futures = tasks.map { segmentPool.submit(it) }
+                                for ((bIdx, fut) in futures.withIndex()) {
+                                    if (entry.cancelled.get()) break
+                                    val chunk = fut.get()
+                                    fos.write(chunk)
+                                    val absIdx = offset + bIdx
+                                    entry.bytesDownloaded += chunk.size
+                                    entry.completedSegments = absIdx + 1
+                                    entry.progress = (absIdx + 1).toDouble() / segments.size
+                                    val slot = absIdx % conns
+                                    val slotsTotal = ((segments.size + conns - 1) / conns).coerceAtLeast(1)
+                                    val slotDone = (absIdx / conns) + 1
+                                    entry.chunkProgress[slot] = (slotDone.toDouble() / slotsTotal).coerceAtMost(1.0)
                                     updateDownloadSpeed(entry)
                                 }
+                                offset = batchEnd
                             }
                         }
                     } else {
-                        val segments = resolveHlsSegments(targetUrl, ref)
-                        if (segments.isEmpty()) throw RuntimeException("HLS parçası bulunamadı")
-                        entry.totalSegments = segments.size
-                        FileOutputStream(outFile).use { fos ->
-                            for ((idx, segUrl) in segments.withIndex()) {
-                                if (entry.cancelled.get()) break
-                                val bytes = streamClient.newCall(buildUpstreamRequest(segUrl, ref)).execute().use { r ->
-                                    if (!r.isSuccessful) throw RuntimeException("Parça HTTP ${r.code}")
-                                    r.body?.bytes() ?: ByteArray(0)
+                        val mp4File = File(downloadDir, "$id.${extGuess.ifEmpty { "mp4" }}")
+                        entry.file = mp4File
+                        entry.connections = 1
+                        entry.totalSegments = 1
+                        entry.chunkProgress = DoubleArray(1) { 0.0 }
+                        entry.note = "Doğrudan yüksek hızlı akış"
+
+                        val mp4Strategies = listOf(
+                            Pair(ref, true),
+                            Pair(ref, false),
+                            Pair("", false)
+                        )
+                        var downloaded = false
+                        var lastMp4Err: Exception? = null
+                        for ((useRef, includeOrigin) in mp4Strategies) {
+                            if (entry.cancelled.get()) break
+                            try {
+                                streamClient.newCall(buildUpstreamRequest(targetUrl, useRef, null, includeOrigin, ck)).execute().use { resp ->
+                                    if (!resp.isSuccessful) {
+                                        lastMp4Err = RuntimeException("HTTP ${resp.code}")
+                                        return@use
+                                    }
+                                    val ct = (resp.header("Content-Type") ?: "").lowercase()
+                                    if (ct.contains("text/html")) {
+                                        lastMp4Err = RuntimeException("Sunucu video yerine web sayfası döndürdü (farklı kaynak seçin)")
+                                        return@use
+                                    }
+                                    val total = resp.header("Content-Length")?.toLongOrNull()
+                                    entry.totalBytes = total
+                                    val input = resp.body?.byteStream() ?: throw RuntimeException("Boş yanıt")
+                                    FileOutputStream(mp4File).use { fos ->
+                                        val buf = ByteArray(65536)
+                                        while (!entry.cancelled.get()) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            fos.write(buf, 0, n)
+                                            entry.bytesDownloaded += n
+                                            val pct = if (total != null && total > 0) {
+                                                (entry.bytesDownloaded.toDouble() / total).coerceAtMost(0.995)
+                                            } else 0.5
+                                            entry.progress = pct
+                                            entry.chunkProgress[0] = pct
+                                            updateDownloadSpeed(entry)
+                                        }
+                                    }
+                                    downloaded = true
                                 }
-                                fos.write(bytes)
-                                entry.bytesDownloaded += bytes.size
-                                entry.completedSegments = idx + 1
-                                entry.progress = (idx + 1).toDouble() / segments.size
-                                updateDownloadSpeed(entry)
+                                if (downloaded) break
+                            } catch (ex: Exception) {
+                                lastMp4Err = ex
                             }
+                        }
+                        if (!downloaded && !entry.cancelled.get()) {
+                            throw lastMp4Err ?: RuntimeException("Doğrudan video indirilemedi")
                         }
                     }
 
                     if (entry.cancelled.get()) {
                         entry.status = "cancelled"
-                        outFile.delete()
+                        entry.file.delete()
                     } else {
-                        entry.status = "completed"
+                        entry.totalBytes = entry.file.length()
                         entry.progress = 1.0
+                        entry.chunkProgress = DoubleArray(entry.connections) { 1.0 }
                         entry.speedBps = 0.0
                         entry.etaSec = 0L
+
+                        if (entry.saveToDevice && onAutoSaveDownload != null) {
+                            val ext = entry.file.extension.ifEmpty { "mp4" }
+                            val mime = if (ext.equals("ts", true)) "video/mp2t" else "video/mp4"
+                            val finalFilename = sanitizeFilename(entry.title, ext)
+                            val saved = onAutoSaveDownload.invoke(entry.file, finalFilename, mime)
+                            if (!saved.isNullOrBlank()) {
+                                entry.savedPath = saved
+                                entry.note = "Kaydedildi: $saved"
+                            }
+                        }
+                        entry.status = "completed"
+                        saveDownloadsIndex()
                     }
                 } catch (e: Exception) {
                     if (entry.cancelled.get()) {
                         entry.status = "cancelled"
                     } else {
+                        val rootCause = (e as? java.util.concurrent.ExecutionException)?.cause ?: e
                         entry.status = "failed"
-                        entry.error = e.message ?: "İndirme başarısız"
+                        entry.error = rootCause.message?.takeIf { it.isNotBlank() } ?: "İndirme başarısız"
                     }
                 }
             }
@@ -863,6 +1372,7 @@ class LocalServer(private val context: Context) {
         if (entry != null) {
             entry.cancelled.set(true)
             entry.file.delete()
+            saveDownloadsIndex()
             sendJson(out, 200, "true")
         } else {
             sendJson(out, 200, "false")

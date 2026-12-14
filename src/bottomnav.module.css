@@ -178,6 +178,11 @@
   color: var(--color-text-primary);
 }
 
+.item[data-selected] svg {
+  color: var(--color-accent, #e50914);
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--color-accent, #e50914) 55%, transparent));
+}
+
 .item[data-selected]:hover {
   background: transparent;
 }

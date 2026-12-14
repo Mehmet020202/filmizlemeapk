@@ -171,10 +171,74 @@ export const api = {
   },
   providerStatus: async (
     providerId: string,
-  ): Promise<{providerId: string; hasCookie: boolean; cfBlocked: boolean}> => {
+  ): Promise<{
+    providerId: string;
+    hasCookie: boolean;
+    hasDirectCookie?: boolean;
+    cfBlocked: boolean;
+    activeOrigin?: string;
+    seyirTurkVip?: boolean;
+  }> => {
     const res = await fetch(`/api/ozgur/provider/status?providerId=${encodeURIComponent(providerId)}`);
-    if (!res.ok) return {providerId, hasCookie: false, cfBlocked: false};
-    return (await res.json()) as {providerId: string; hasCookie: boolean; cfBlocked: boolean};
+    if (!res.ok) return {providerId, hasCookie: false, hasDirectCookie: false, cfBlocked: false};
+    return (await res.json()) as {
+      providerId: string;
+      hasCookie: boolean;
+      hasDirectCookie?: boolean;
+      cfBlocked: boolean;
+      activeOrigin?: string;
+      seyirTurkVip?: boolean;
+    };
+  },
+  seyirTurkStatus: async (): Promise<{
+    loggedIn: boolean;
+    username: string;
+    email: string;
+    userId: string;
+    vipActive: boolean;
+    probeCount?: number;
+    lastError: string | null;
+  }> => {
+    const res = await fetch('/api/ozgur/seyirturk/status');
+    if (!res.ok) {
+      return {loggedIn: false, username: '', email: '', userId: '', vipActive: false, probeCount: 0, lastError: null};
+    }
+    return (await res.json()) as {
+      loggedIn: boolean;
+      username: string;
+      email: string;
+      userId: string;
+      vipActive: boolean;
+      probeCount?: number;
+      lastError: string | null;
+    };
+  },
+  seyirTurkLogin: async (
+    username: string,
+    password: string,
+  ): Promise<{
+    ok: boolean;
+    error: string | null;
+    status?: {loggedIn: boolean; username: string; email: string; userId: string; vipActive: boolean; lastError: string | null};
+  }> => {
+    const res = await fetch('/api/ozgur/seyirturk/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username, password}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string | null;
+      status?: {loggedIn: boolean; username: string; email: string; userId: string; vipActive: boolean; lastError: string | null};
+    };
+    return {
+      ok: Boolean(data.ok),
+      error: data.error ?? (res.ok ? null : `HTTP ${res.status}`),
+      status: data.status,
+    };
+  },
+  seyirTurkLogout: async (): Promise<void> => {
+    await fetch('/api/ozgur/seyirturk/logout', {method: 'POST'});
   },
   search: (query: string) =>
     isWebApiEnabled()
@@ -275,7 +339,7 @@ export function liveStream(channel: LiveChannel, backups: LiveChannel[] = []): S
 export function looksLikeHls(variant: StreamVariant): boolean {
   if (variant.isHls) return true;
   const u = variant.streamUrl.toLowerCase();
-  return u.includes('.m3u8') || u.includes('%2fmt%2f') || u.includes('%2fmi%2f');
+  return u.includes('.m3u8') || u.includes('master.txt') || u.includes('%2fmt%2f') || u.includes('%2fmi%2f');
 }
 
 export function subtitlesFor(variant: StreamVariant, stream: StreamResult) {
@@ -310,5 +374,35 @@ export function triggerFastDownload(streamUrl: string, title: string, referer?: 
   document.body.appendChild(a);
   a.click();
   a.remove();
+}
+
+interface AndroidVerificationBridge {
+  openProviderVerification?: (providerId: string, url: string) => boolean;
+  clearProviderSession?: (providerId: string) => void;
+}
+
+export function canUseNativeProviderVerification(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as {OzgurceizleApp?: AndroidVerificationBridge}).OzgurceizleApp;
+  return typeof bridge?.openProviderVerification === 'function';
+}
+
+export function openNativeProviderVerification(providerId: string, url: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as {OzgurceizleApp?: AndroidVerificationBridge}).OzgurceizleApp;
+  if (typeof bridge?.openProviderVerification === 'function') {
+    return Boolean(bridge.openProviderVerification(providerId, url));
+  }
+  return false;
+}
+
+export function clearNativeProviderSession(providerId: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as {OzgurceizleApp?: AndroidVerificationBridge}).OzgurceizleApp;
+  if (typeof bridge?.clearProviderSession === 'function') {
+    bridge.clearProviderSession(providerId);
+    return true;
+  }
+  return false;
 }
 

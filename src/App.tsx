@@ -49,11 +49,14 @@ import {
   SquaresFour,
   Television,
   DotsThreeOutline,
+  SlidersHorizontal,
   UserSwitch,
 } from '@phosphor-icons/react';
 
+import modern from './modern.module.css';
+
 import type {MediaItem} from './api';
-import {api, errorText} from './api';
+import {api, canUseNativeProviderVerification, errorText, openNativeProviderVerification} from './api';
 import {useIptvConfig} from './iptvStore';
 import {playDownload} from './downloads';
 import {openWatchTogether} from './watchTogether';
@@ -210,6 +213,7 @@ export function App() {
   // Sade mod (varsayılan): akış platformu kadar az düğme. Araçlar Gelişmiş modda.
   const {advancedMode: advanced, showSiteNames, hiddenProviders} = useSettings();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [isTmdbOpen, setIsTmdbOpen] = useState(false);
   const [pages, setPages] = useState<Page[]>([]);
   const zs = useOzgurceizle();
@@ -235,7 +239,14 @@ export function App() {
   const [currentPage, setCurrentPage] = useState(1);
   const [hasMorePages, setHasMorePages] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [cfNotice, setCfNotice] = useState<{providerId: string; hasCookie: boolean; cfBlocked: boolean} | null>(null);
+  const [cfNotice, setCfNotice] = useState<{
+    providerId: string;
+    hasCookie: boolean;
+    hasDirectCookie?: boolean;
+    cfBlocked: boolean;
+    activeOrigin?: string;
+    seyirTurkVip?: boolean;
+  } | null>(null);
   const [yearFilter, setYearFilter] = useState('all');
   const [ratingFilter, setRatingFilter] = useState('0');
   const [sortOrder, setSortOrder] = useState('default');
@@ -307,17 +318,24 @@ export function App() {
     [providerFilter, section, hiddenProviders],
   );
 
+  const isAnizmContext =
+    providerFilter === 'anizm' ||
+    providerFilter === 'tranimeizle' ||
+    (providerFilter === 'all' && section === 'anime');
+  const effectiveFeedMode: 'popular' | 'latest' | 'recommended' =
+    feedMode === 'latest' || (isAnizmContext && sortOrder === 'newest') ? 'latest' : feedMode;
+
   useEffect(() => {
-    if (feedMode === 'latest') void loadLatest(false);
-    else if (feedMode === 'recommended') void loadRecommended(false);
-  }, [feedMode, loadLatest, loadRecommended]);
+    if (effectiveFeedMode === 'latest') void loadLatest(false);
+    else if (effectiveFeedMode === 'recommended') void loadRecommended(false);
+  }, [effectiveFeedMode, loadLatest, loadRecommended]);
 
   useEffect(() => {
     setExtraPages([]);
     setCurrentPage(1);
     setHasMorePages(section !== 'live' && section !== 'iptv' && !section.startsWith('list:'));
     setIsLoadingMore(false);
-  }, [section, providerFilter, feedMode]);
+  }, [section, providerFilter, effectiveFeedMode]);
 
   useEffect(() => {
     const targetProvider =
@@ -339,6 +357,23 @@ export function App() {
     };
   }, [providerFilter, section, feedMode, catalog.length]);
 
+  useEffect(() => {
+    const onSessionUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{providerId?: string}>).detail;
+      const pid = detail?.providerId || 'hdfilmcehennemi';
+      void api.providerStatus(pid).then(st => {
+        if (providerFilter === pid || (providerFilter === 'all' && pid === 'hdfilmcehennemi')) {
+          setCfNotice(st);
+        }
+      });
+      void loadPopular(true);
+      if (effectiveFeedMode === 'latest') void loadLatest(true);
+      else if (effectiveFeedMode === 'recommended') void loadRecommended(true);
+    };
+    window.addEventListener('ozgur:provider-session-updated', onSessionUpdated);
+    return () => window.removeEventListener('ozgur:provider-session-updated', onSessionUpdated);
+  }, [providerFilter, effectiveFeedMode, loadPopular, loadLatest, loadRecommended]);
+
   const loadMorePages = useCallback(async () => {
     if (isLoadingMore || !hasMorePages) return;
     const nextPage = currentPage + 1;
@@ -347,7 +382,7 @@ export function App() {
       const more = await api.page({
         section: section.startsWith('list:') ? 'all' : section,
         provider: providerFilter,
-        mode: feedMode,
+        mode: effectiveFeedMode,
         page: nextPage,
       });
       const visible = withoutHiddenProviders(more, hiddenProviders);
@@ -367,7 +402,7 @@ export function App() {
     } finally {
       setIsLoadingMore(false);
     }
-  }, [isLoadingMore, hasMorePages, currentPage, section, providerFilter, feedMode, hiddenProviders]);
+  }, [isLoadingMore, hasMorePages, currentPage, section, providerFilter, effectiveFeedMode, hiddenProviders]);
   const hasFilters =
     yearFilter !== 'all' ||
     ratingFilter !== '0' ||
@@ -525,25 +560,32 @@ export function App() {
     (list: MediaItem[]) => {
       if (sortOrder === 'default') return list;
       return [...list].sort((a, b) => {
-        if (sortOrder === 'newest') return (yearOf(b) || 0) - (yearOf(a) || 0);
+        if (sortOrder === 'newest') {
+          if (effectiveFeedMode === 'latest') {
+            const ta = a.addedDate ? Date.parse(a.addedDate) || 0 : 0;
+            const tb = b.addedDate ? Date.parse(b.addedDate) || 0 : 0;
+            if (tb !== ta) return tb - ta;
+          }
+          return (yearOf(b) || 0) - (yearOf(a) || 0);
+        }
         if (sortOrder === 'oldest') return (yearOf(a) || 9999) - (yearOf(b) || 9999);
         if (sortOrder === 'rating') return ratingOf(b) - ratingOf(a);
         return fold(a.title).localeCompare(fold(b.title), 'tr');
       });
     },
-    [sortOrder],
+    [sortOrder, effectiveFeedMode],
   );
   const mergedPool = useMemo(() => {
     const baseSource =
-      feedMode === 'latest'
+      effectiveFeedMode === 'latest'
         ? latestItems
-        : feedMode === 'recommended'
+        : effectiveFeedMode === 'recommended'
           ? recommendedItems
           : catalog;
     if (extraPages.length === 0) return baseSource;
     const seen = new Set(baseSource.map(i => i.url));
     return [...baseSource, ...extraPages.filter(i => !seen.has(i.url))];
-  }, [feedMode, latestItems, recommendedItems, catalog, extraPages]);
+  }, [effectiveFeedMode, latestItems, recommendedItems, catalog, extraPages]);
 
   const gridItems = useMemo(() => {
     const baseSource = isSearchView ? results : mergedPool;
@@ -639,9 +681,9 @@ export function App() {
     setSection(next);
     setQuery('');
     clearSearch();
-    if (next === 'movie' && (providerFilter === 'anizm' || providerFilter === 'dizilla' || providerFilter === 'belgesel' || providerFilter === 'archive')) {
+    if (next === 'movie' && (providerFilter === 'anizm' || providerFilter === 'tranimeizle' || providerFilter === 'dizilla' || providerFilter === 'belgesel' || providerFilter === 'archive')) {
       setProviderFilter('all');
-    } else if (next === 'series' && (providerFilter === 'anizm' || providerFilter === 'youtube' || providerFilter === 'blender')) {
+    } else if (next === 'series' && (providerFilter === 'anizm' || providerFilter === 'tranimeizle' || providerFilter === 'youtube' || providerFilter === 'blender')) {
       setProviderFilter('all');
     } else if (next === 'anime' && (providerFilter === 'dizilla' || providerFilter === 'hdfilmcehennemi' || providerFilter === 'belgesel' || providerFilter === 'youtube')) {
       setProviderFilter('all');
@@ -655,7 +697,7 @@ export function App() {
   };
   const selectProvider = (nextId: string) => {
     setProviderFilter(nextId);
-    if (nextId === 'anizm' && (section === 'movie' || section === 'series' || section === 'docs')) {
+    if ((nextId === 'anizm' || nextId === 'tranimeizle') && (section === 'movie' || section === 'series' || section === 'docs')) {
       setSection('anime');
     } else if (nextId === 'dizilla' && (section === 'movie' || section === 'anime' || section === 'docs')) {
       setSection('series');
@@ -747,14 +789,14 @@ export function App() {
   const busy =
     isLoading ||
     isSearching ||
-    (feedMode === 'latest' && isLatestLoading) ||
-    (feedMode === 'recommended' && isRecommendedLoading);
+    (effectiveFeedMode === 'latest' && isLatestLoading) ||
+    (effectiveFeedMode === 'recommended' && isRecommendedLoading);
   const refresh = () =>
     isSearchView
       ? void runSearch(activeQuery)
-      : feedMode === 'latest'
+      : effectiveFeedMode === 'latest'
         ? void loadLatest(true)
-        : feedMode === 'recommended'
+        : effectiveFeedMode === 'recommended'
           ? void loadRecommended(true)
           : void loadPopular(true);
 
@@ -843,6 +885,7 @@ export function App() {
   const phoneMoreItems: DropdownMenuOption[] = [
     {id: 'anime', label: 'Anime', icon: <Icon icon={Sparkle} />, onClick: () => goTo('anime')},
     {id: 'all', label: t('nav.all'), icon: <Icon icon={SquaresFour} />, onClick: () => goTo('all')},
+    {id: 'downloads', label: 'İndirilenler', icon: <Icon icon={DownloadSimple} />, onClick: () => setIsDownloadsOpen(true)},
     {type: 'divider'},
     ...(advanced
       ? ([
@@ -859,49 +902,137 @@ export function App() {
     {id: 'settings', label: t('action.settings'), icon: <Icon icon={GearSix} />, onClick: () => setIsSettingsOpen(true)},
   ];
 
+  const activeFilterCount =
+    Number(yearFilter !== 'all') +
+    Number(ratingFilter !== '0') +
+    Number(multiOnly) +
+    Number(genreFilter !== 'all') +
+    Number(originFilter !== 'all') +
+    Number(durationFilter !== 'all') +
+    Number(languageFilter !== 'all') +
+    Number(sortOrder !== 'default');
+
   return (
     <AppShell contentPadding={isNarrow ? 3 : 6}>
-      <VStack gap={6}>
+      <div className={modern.shellWrap}>
+      <VStack gap={4}>
+        <header className={modern.topHeader}>
+          <div
+            className={modern.brandGroup}
+            onClick={() => goTo('discover')}
+            onKeyDown={e => {
+              if (e.key === 'Enter' || e.key === ' ') goTo('discover');
+            }}
+            role="button"
+            tabIndex={0}>
+            <div className={modern.brandMark} aria-hidden="true">Öİ</div>
+            <div className={modern.brandText}>
+              <span className={modern.brandTitle}>Özgürce İzle</span>
+              <span className={modern.brandSub}>
+                {selectedProviderLabel || 'Tüm Kaynaklar'} ·{' '}
+                {effectiveFeedMode === 'latest'
+                  ? isAnizmContext
+                    ? 'Yeni Bölümler'
+                    : 'Son Yüklenenler'
+                  : effectiveFeedMode === 'recommended'
+                    ? 'Tavsiyeler'
+                    : 'Popüler'}
+              </span>
+            </div>
+          </div>
+          <div className={modern.quickActions}>
+            <button
+              type="button"
+              className={`${modern.iconPill} ${isSearchVisible ? modern.iconPillActive : ''}`}
+              onClick={openSearch}
+              aria-label={t('search.label')}
+              title={t('search.label')}>
+              <Icon icon={MagnifyingGlass} size="sm" />
+              <span className={modern.iconPillLabel}>{t('search.label')}</span>
+            </button>
+            {!isOwnPage && !showList && (
+              <button
+                type="button"
+                className={`${modern.iconPill} ${isFiltersOpen || activeFilterCount > 0 ? modern.iconPillActive : ''}`}
+                onClick={() => setIsFiltersOpen(v => !v)}
+                aria-label="Filtreler"
+                title="Filtreler">
+                <Icon icon={SlidersHorizontal} size="sm" />
+                <span className={modern.iconPillLabel}>Filtrele</span>
+                {activeFilterCount > 0 && <span className={modern.pillBadge}>{activeFilterCount}</span>}
+              </button>
+            )}
+            <button
+              type="button"
+              className={modern.iconPill}
+              onClick={() => setIsDownloadsOpen(true)}
+              aria-label="İndirilenler"
+              title="İndirilenler">
+              <Icon icon={DownloadSimple} size="sm" />
+              <span className={modern.iconPillLabel}>İndirilenler</span>
+            </button>
+            <button
+              type="button"
+              className={modern.iconPill}
+              onClick={refresh}
+              aria-label={t('action.refresh')}
+              title={t('action.refresh')}>
+              <Icon icon={ArrowsClockwise} size="sm" />
+            </button>
+            <button
+              type="button"
+              className={modern.iconPill}
+              onClick={() => setIsSettingsOpen(true)}
+              aria-label={t('action.settings')}
+              title={t('action.settings')}>
+              <Icon icon={GearSix} size="sm" />
+            </button>
+          </div>
+        </header>
         {isSearchVisible && (
           <StackItem ref={searchBox}>
-            <TextInput
-              label={t('search.label')}
-              isLabelHidden
-              type="search"
-              placeholder={t('search.placeholder')}
-              value={query}
-              onChange={setQuery}
-              onEnter={() => void runSearch(query)}
-              onBlur={() => query.length === 0 && !isSearchView && setIsSearchOpen(false)}
-              startIcon="search"
-              hasClear
-              width="100%"
-            />
+            <div className={modern.searchCard}>
+              <VStack gap={2}>
+                <TextInput
+                  label={t('search.label')}
+                  isLabelHidden
+                  type="search"
+                  placeholder={t('search.placeholder')}
+                  value={query}
+                  onChange={setQuery}
+                  onEnter={() => void runSearch(query)}
+                  onBlur={() => query.length === 0 && !isSearchView && setIsSearchOpen(false)}
+                  startIcon="search"
+                  hasClear
+                  width="100%"
+                />
+                {isSearchOpen && query.length === 0 && recentSearches.length > 0 && (
+                  <HStack gap={2} wrap="wrap" vAlign="center">
+                    <Text type="supporting" color="secondary">
+                      {t('search.recent')}
+                    </Text>
+                    {recentSearches.map(q => (
+                      <Button
+                        key={q}
+                        label={q}
+                        aria-label={`${t('search.label')}: ${q}`}
+                        variant="secondary"
+                        size="sm"
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => {
+                          setQuery(q);
+                          void runSearch(q);
+                        }}
+                      />
+                    ))}
+                    <Button label={t('search.clear')} variant="ghost" size="sm" onMouseDown={e => e.preventDefault()} onClick={clearRecentSearches} />
+                  </HStack>
+                )}
+              </VStack>
+            </div>
           </StackItem>
         )}
         <CastBar />
-        {isSearchOpen && query.length === 0 && recentSearches.length > 0 && (
-          <HStack gap={2} wrap="wrap" vAlign="center">
-            <Text type="supporting" color="secondary">
-              {t('search.recent')}
-            </Text>
-            {recentSearches.map(q => (
-              <Button
-                key={q}
-                label={q}
-                aria-label={`${t('search.label')}: ${q}`}
-                variant="secondary"
-                size="sm"
-                onMouseDown={e => e.preventDefault()}
-                onClick={() => {
-                  setQuery(q);
-                  void runSearch(q);
-                }}
-              />
-            ))}
-            <Button label={t('search.clear')} variant="ghost" size="sm" onMouseDown={e => e.preventDefault()} onClick={clearRecentSearches} />
-          </HStack>
-        )}
         {error && <Banner status="error" title="İçerikler yüklenemedi" description={error} collapsible={false} />}
         {zs.offlineSince !== null && (
           <Banner
@@ -919,258 +1050,305 @@ export function App() {
             collapsible={false}
           />
         )}
-        {cfNotice && cfNotice.cfBlocked && !cfNotice.hasCookie && !isOwnPage && !showList && (
-          <Banner
-            status="info"
-            title={`${cfNotice.providerId === 'anizm' ? 'Anizm.net' : 'HDFilmCehennemi.nl'} sunucu erişimi Cloudflare koruması altında`}
-            description={
-              cfNotice.providerId === 'anizm'
-                ? feedMode === 'latest'
-                  ? 'Anizm.net /yeniler sayfasına şu an erişilemiyor; bu akış engel kalkana kadar boş kalabilir. Doğrudan liste için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
-                  : 'Şu an AniList + Açık Akış köprüsü üzerinden anime kataloğu gösteriliyor. Anizm.net’in doğrudan kendi listesi için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
-                : feedMode === 'recommended'
-                  ? 'HDFilmCehennemi tavsiye listesi Cloudflare tarafından engelleniyor; şu an yedek katalog gösteriliyor. Doğrudan /category/tavsiye-filmler-izle6/ listesini çekmek için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
-                  : 'HDFilmCehennemi sayfalarına doğrudan erişim Cloudflare tarafından engelleniyor; yedek katalog gösteriliyor. Doğrudan site listeleri için Ayarlar → Siteler’den kendi tarayıcı oturumuna ait cf_clearance çerezini ekleyebilirsin.'
-            }
-            collapsible={false}>
-            <Button label="Ayarlar → Siteler" size="sm" variant="secondary" onClick={() => setIsSettingsOpen(true)} />
-          </Banner>
-        )}
-        {!isOwnPage && !showList && (
-          <VStack gap={3}>
-            <HStack gap={2} vAlign="center" wrap="wrap">
-              <Button
-                label={t('nav.home')}
-                size="sm"
-                variant={section === 'discover' && !isSearchView ? 'primary' : 'ghost'}
-                icon={<Icon icon={House} />}
-                onClick={() => goTo('discover')}
-              />
-              <Button
-                label={t('nav.movies')}
-                size="sm"
-                variant={section === 'movie' && !isSearchView ? 'primary' : 'ghost'}
-                icon={<Icon icon={FilmSlate} />}
-                onClick={() => goTo('movie')}
-              />
-              <Button
-                label={t('nav.series')}
-                size="sm"
-                variant={section === 'series' && !isSearchView ? 'primary' : 'ghost'}
-                icon={<Icon icon={Television} />}
-                onClick={() => goTo('series')}
-              />
-              <Button
-                label="Anime"
-                size="sm"
-                variant={section === 'anime' && !isSearchView ? 'primary' : 'ghost'}
-                icon={<Icon icon={Sparkle} />}
-                onClick={() => goTo('anime')}
-              />
-              <Button
-                label={t('nav.all')}
-                size="sm"
-                variant={section === 'all' && !isSearchView ? 'primary' : 'ghost'}
-                icon={<Icon icon={SquaresFour} />}
-                onClick={() => goTo('all')}
-              />
-              <StackItem size="fill" />
-              <Button
-                label="Popüler"
-                size="sm"
-                variant={feedMode === 'popular' ? 'primary' : 'secondary'}
-                icon={<Icon icon={Sparkle} />}
-                onClick={() => setFeedMode('popular')}
-              />
-              <Button
-                label="En Son Yüklenenler"
-                size="sm"
-                variant={feedMode === 'latest' ? 'primary' : 'secondary'}
-                icon={<Icon icon={Clock} />}
-                isLoading={feedMode === 'latest' && isLatestLoading}
-                onClick={() => setFeedMode('latest')}
-              />
-              <Button
-                label={providerFilter === 'hdfilmcehennemi' ? 'Tavsiye Filmler' : 'Tavsiye Edilenler'}
-                size="sm"
-                variant={feedMode === 'recommended' ? 'primary' : 'secondary'}
-                icon={<Icon icon={Star} />}
-                isLoading={feedMode === 'recommended' && isRecommendedLoading}
-                onClick={() => setFeedMode('recommended')}
-              />
-              <Button
-                label="İndirilenler"
-                size="sm"
-                variant="secondary"
-                icon={<Icon icon={DownloadSimple} />}
-                onClick={() => setIsDownloadsOpen(true)}
-              />
-            </HStack>
-            <HStack gap={2} vAlign="center" wrap="wrap">
-              <Button
-                label={`Tüm Siteler (${visibleProviders.length})`}
-                size="sm"
-                variant={providerFilter === 'all' ? 'primary' : 'ghost'}
-                onClick={() => selectProvider('all')}
-              />
-              {visibleProviders.map(p => (
+        {cfNotice &&
+          !isOwnPage &&
+          !showList &&
+          ((cfNotice.providerId === 'hdfilmcehennemi' &&
+            (!cfNotice.hasCookie ||
+              cfNotice.cfBlocked ||
+              (effectiveFeedMode === 'recommended' && !cfNotice.hasDirectCookie))) ||
+            (cfNotice.providerId === 'anizm' && cfNotice.cfBlocked && !cfNotice.hasCookie)) && (
+            <Banner
+              status="info"
+              title={
+                cfNotice.providerId === 'anizm'
+                  ? 'Anizm.net sunucu erişimi Cloudflare koruması altında'
+                  : effectiveFeedMode === 'recommended' && !cfNotice.hasDirectCookie
+                    ? 'HDFilmCehennemi.nl Tavsiye Filmler Doğrulaması'
+                    : cfNotice.cfBlocked
+                      ? 'HDFilmCehennemi.nl oturumu yenilenmeli'
+                      : 'Doğrudan hdfilmcehennemi.nl bağlantısı'
+              }
+              description={
+                cfNotice.providerId === 'anizm'
+                  ? feedMode === 'latest'
+                    ? 'Anizm.net /yeniler sayfasına şu an erişilemiyor; alternatif kaynak aktif. Doğrudan Anizm.net için oturum doğrulayabilirsin.'
+                    : 'Şu an alternatif anime kaynağı gösteriliyor. Anizm.net doğrudan bağlantısı için oturum doğrulayabilirsin.'
+                  : effectiveFeedMode === 'recommended' && !cfNotice.hasDirectCookie
+                    ? 'Doğrudan hdfilmcehennemi.nl/category/tavsiye-filmler-izle6/ listesini göstermek için siteyi cihazında bir kez doğrula.'
+                    : cfNotice.cfBlocked
+                      ? 'hdfilmcehennemi.nl Cloudflare oturumunun süresi dolduğu için şu an yedek liste gösteriliyor. Yeniden doğrulayabilir veya Ayarlar → Siteler’den seyirTURK VIP hesabınla bağlanabilirsin.'
+                      : 'Şu an yedek kaynak (hdfilmcehennemi2.biz) gösteriliyor. Doğrudan hdfilmcehennemi.nl için siteyi doğrula veya Ayarlar → Siteler’den seyirTURK VIP hesabınla giriş yap.'
+              }
+              collapsible={false}>
+              <HStack gap={2} wrap="wrap">
+                {canUseNativeProviderVerification() && (
+                  <Button
+                    label={
+                      cfNotice.providerId === 'anizm'
+                        ? 'Anizm.net Doğrula'
+                        : effectiveFeedMode === 'recommended'
+                          ? 'Tavsiye Filmler İçin Doğrula'
+                          : 'HDFilmCehennemi.nl Doğrula'
+                    }
+                    size="sm"
+                    variant="primary"
+                    onClick={() =>
+                      openNativeProviderVerification(
+                        cfNotice.providerId,
+                        cfNotice.providerId === 'anizm'
+                          ? 'https://anizm.net/'
+                          : effectiveFeedMode === 'recommended'
+                            ? 'https://www.hdfilmcehennemi.nl/category/tavsiye-filmler-izle6/'
+                            : 'https://www.hdfilmcehennemi.nl/',
+                      )
+                    }
+                  />
+                )}
                 <Button
-                  key={p.id}
-                  label={providerDisplayName(p, showSiteNames)}
+                  label={cfNotice.providerId === 'hdfilmcehennemi' ? 'seyirTURK VIP Girişi' : 'Ayarlar → Siteler'}
                   size="sm"
-                  variant={providerFilter === p.id ? 'primary' : 'ghost'}
-                  onClick={() => selectProvider(p.id)}
+                  variant="secondary"
+                  onClick={() => setIsSettingsOpen(true)}
                 />
+              </HStack>
+            </Banner>
+          )}
+        {!isOwnPage && !showList && (
+          <div className={modern.pillRailWrap}>
+            <div className={modern.pillRow} role="navigation" aria-label="Kategoriler ve Akış">
+              <button
+                type="button"
+                className={`${modern.chip} ${section === 'discover' && !isSearchView ? modern.chipActive : ''}`}
+                onClick={() => goTo('discover')}>
+                <Icon icon={House} size="sm" />
+                {t('nav.home')}
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${section === 'movie' && !isSearchView ? modern.chipActive : ''}`}
+                onClick={() => goTo('movie')}>
+                <Icon icon={FilmSlate} size="sm" />
+                {t('nav.movies')}
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${section === 'series' && !isSearchView ? modern.chipActive : ''}`}
+                onClick={() => goTo('series')}>
+                <Icon icon={Television} size="sm" />
+                {t('nav.series')}
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${section === 'anime' && !isSearchView ? modern.chipActive : ''}`}
+                onClick={() => goTo('anime')}>
+                <Icon icon={Sparkle} size="sm" />
+                Anime
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${section === 'all' && !isSearchView ? modern.chipActive : ''}`}
+                onClick={() => goTo('all')}>
+                <Icon icon={SquaresFour} size="sm" />
+                {t('nav.all')}
+              </button>
+              <span className={modern.pillDivider} aria-hidden="true" />
+              <button
+                type="button"
+                className={`${modern.chip} ${effectiveFeedMode === 'popular' ? modern.chipActive : ''}`}
+                onClick={() => {
+                  setFeedMode('popular');
+                  if (isAnizmContext && sortOrder === 'newest') setSortOrder('default');
+                }}>
+                <Icon icon={Sparkle} size="sm" />
+                Popüler
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${effectiveFeedMode === 'latest' ? modern.chipActive : ''}`}
+                onClick={() => setFeedMode('latest')}>
+                <Icon icon={Clock} size="sm" />
+                {isAnizmContext ? 'Yeni Bölümler' : 'En Son Yüklenenler'}
+              </button>
+              <button
+                type="button"
+                className={`${modern.chip} ${effectiveFeedMode === 'recommended' ? modern.chipActive : ''}`}
+                onClick={() => {
+                  setFeedMode('recommended');
+                  if (isAnizmContext && sortOrder === 'newest') setSortOrder('default');
+                }}>
+                <Icon icon={Star} size="sm" />
+                {providerFilter === 'hdfilmcehennemi' ? 'Tavsiye Filmler' : 'Tavsiye Edilenler'}
+              </button>
+            </div>
+            <div className={modern.pillRow} role="region" aria-label="Kaynak Siteler">
+              <button
+                type="button"
+                className={`${modern.chip} ${modern.chipSoft} ${providerFilter === 'all' ? modern.chipSoftActive : ''}`}
+                onClick={() => selectProvider('all')}>
+                {providerFilter === 'all' && <span className={modern.liveDot} aria-hidden="true" />}
+                Tüm Siteler ({visibleProviders.length})
+              </button>
+              {visibleProviders.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`${modern.chip} ${modern.chipSoft} ${providerFilter === p.id ? modern.chipSoftActive : ''}`}
+                  onClick={() => selectProvider(p.id)}>
+                  {providerFilter === p.id && <span className={modern.liveDot} aria-hidden="true" />}
+                  {providerDisplayName(p, showSiteNames)}
+                </button>
               ))}
-            </HStack>
-          </VStack>
+            </div>
+          </div>
         )}
         {(!showDiscover || isFilteredDiscover || !isOwnPage) && !isOwnPage && (
-          <VStack gap={4}>
+          <VStack gap={3}>
             {(!showDiscover || isFilteredDiscover || showList) && (
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                <StackItem size="fill">
-                  <HStack gap={3} vAlign="center">
-                    <Heading level={1}>{heading}</Heading>
-                    {!busy && !isOwnPage && <Token label={`${count} ${t('action.itemsCount')}`} size="sm" />}
-                  </HStack>
-                </StackItem>
-                {showList && activeListItems.length > 0 && (
-                  <Button
-                    label={isEditingList ? t('action.done') : t('action.edit')}
-                    variant={isEditingList ? 'primary' : 'ghost'}
-                    onClick={() => setIsEditingList(v => !v)}
-                  />
-                )}
-                {showList && !isBuiltInList(activeList.id) && (
-                  <DropdownMenu
-                    button={{label: 'Liste', variant: 'ghost'}}
-                    alignment="end"
-                    items={[
-                      {
-                        label: 'Yeniden adlandır',
-                        onClick: () => setNaming({mode: 'rename', id: activeList.id, name: activeList.name}),
-                      },
-                      {
-                        label: 'Listeyi sil',
-                        variant: 'destructive',
-                        onClick: () => {
-                          deleteList(activeList.id);
-                          goTo('discover');
+              <div className={modern.sectionHeaderBar}>
+                <div className={modern.sectionTitleAccent}>
+                  <span className={modern.sectionAccentBar} aria-hidden="true" />
+                  <Heading level={2}>{heading}</Heading>
+                  {!busy && !isOwnPage && <Token label={`${count} ${t('action.itemsCount')}`} size="sm" />}
+                </div>
+                <HStack gap={2} vAlign="center">
+                  {showList && activeListItems.length > 0 && (
+                    <Button
+                      label={isEditingList ? t('action.done') : t('action.edit')}
+                      variant={isEditingList ? 'primary' : 'ghost'}
+                      onClick={() => setIsEditingList(v => !v)}
+                    />
+                  )}
+                  {showList && !isBuiltInList(activeList.id) && (
+                    <DropdownMenu
+                      button={{label: 'Liste', variant: 'ghost'}}
+                      alignment="end"
+                      items={[
+                        {
+                          label: 'Yeniden adlandır',
+                          onClick: () => setNaming({mode: 'rename', id: activeList.id, name: activeList.name}),
                         },
-                      },
-                    ]}
-                  />
-                )}
-                {!isOwnPage && !showList && (
+                        {
+                          label: 'Listeyi sil',
+                          variant: 'destructive',
+                          onClick: () => {
+                            deleteList(activeList.id);
+                            goTo('discover');
+                          },
+                        },
+                      ]}
+                    />
+                  )}
+                </HStack>
+              </div>
+            )}
+            {!showList && (isFiltersOpen || activeFilterCount > 0) && (
+              <div className={modern.filterPanel}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
                   <Selector
                     label="Site"
                     isLabelHidden
-                    width={220}
+                    width={190}
                     options={providerOptions}
                     value={providerFilter}
                     onChange={v => selectProvider(v ?? 'all')}
                   />
-                )}
-              </HStack>
-            )}
-            {!showList && (
-              <HStack gap={3} vAlign="center" wrap="wrap">
-                {advanced && (
+                  {advanced && (
+                    <Selector
+                      label="Yıl"
+                      isLabelHidden
+                      width={165}
+                      options={YEAR_FILTERS}
+                      value={yearFilter}
+                      onChange={v => setYearFilter(v ?? 'all')}
+                    />
+                  )}
                   <Selector
-                    label="Yıl"
+                    label="Tür"
                     isLabelHidden
-                    width={190}
-                    options={YEAR_FILTERS}
-                    value={yearFilter}
-                    onChange={v => setYearFilter(v ?? 'all')}
+                    width={170}
+                    options={genreOptions}
+                    value={genreFilter}
+                    onChange={v => setGenreFilter(v ?? 'all')}
                   />
-                )}
-                <Selector
-                  label="Tür"
-                  isLabelHidden
-                  width={185}
-                  options={genreOptions}
-                  value={genreFilter}
-                  onChange={v => setGenreFilter(v ?? 'all')}
-                />
-                {advanced && (
+                  {advanced && (
+                    <Selector
+                      label="Yapım"
+                      isLabelHidden
+                      width={150}
+                      options={[
+                        {value: 'all', label: 'Yerli ve yabancı'},
+                        {value: 'local', label: 'Yerli'},
+                        {value: 'foreign', label: 'Yabancı'},
+                      ]}
+                      value={originFilter}
+                      onChange={v => setOriginFilter((v as 'all' | 'local' | 'foreign' | null) ?? 'all')}
+                    />
+                  )}
+                  {advanced && (
+                    <Selector
+                      label="Orijinal dil"
+                      isLabelHidden
+                      width={150}
+                      options={LANGUAGE_FILTERS}
+                      value={languageFilter}
+                      onChange={v => setLanguageFilter(v ?? 'all')}
+                    />
+                  )}
+                  {advanced && (
+                    <Selector
+                      label="Süre"
+                      isLabelHidden
+                      width={155}
+                      options={DURATION_FILTERS}
+                      value={durationFilter}
+                      onChange={v => setDurationFilter(v ?? 'all')}
+                    />
+                  )}
+                  {advanced && (
+                    <Selector
+                      label="IMDb puanı"
+                      isLabelHidden
+                      width={150}
+                      options={RATING_FILTERS}
+                      value={ratingFilter}
+                      onChange={v => setRatingFilter(v ?? '0')}
+                    />
+                  )}
                   <Selector
-                    label="Yapım"
+                    label="Sıralama"
                     isLabelHidden
-                    width={150}
-                    options={[
-                      {value: 'all', label: 'Yerli ve yabancı'},
-                      {value: 'local', label: 'Yerli'},
-                      {value: 'foreign', label: 'Yabancı'},
-                    ]}
-                    value={originFilter}
-                    onChange={v => setOriginFilter((v as 'all' | 'local' | 'foreign' | null) ?? 'all')}
+                    width={175}
+                    options={SORT_OPTIONS}
+                    value={sortOrder}
+                    onChange={v => setSortOrder(v ?? 'default')}
                   />
-                )}
-                {advanced && (
-                  <Selector
-                    label="Orijinal dil"
-                    isLabelHidden
-                    width={150}
-                    options={LANGUAGE_FILTERS}
-                    value={languageFilter}
-                    onChange={v => setLanguageFilter(v ?? 'all')}
-                  />
-                )}
-                {advanced && (
-                  <Selector
-                    label="Süre"
-                    isLabelHidden
-                    width={160}
-                    options={DURATION_FILTERS}
-                    value={durationFilter}
-                    onChange={v => setDurationFilter(v ?? 'all')}
-                  />
-                )}
-                {advanced && (
-                  <Selector
-                    label="IMDb puanı"
-                    isLabelHidden
-                    width={150}
-                    options={RATING_FILTERS}
-                    value={ratingFilter}
-                    onChange={v => setRatingFilter(v ?? '0')}
-                  />
-                )}
-                <Selector
-                  label="Sıralama"
-                  isLabelHidden
-                  width={180}
-                  options={SORT_OPTIONS}
-                  value={sortOrder}
-                  onChange={v => setSortOrder(v ?? 'default')}
-                />
-                {advanced && (
-                  <Switch
-                    label="Dublaj ve altyazı seçenekli"
-                    value={multiOnly}
-                    onChange={setMultiOnly}
-                  />
-                )}
-                {(hasFilters || sortOrder !== 'default') && (
-                  <Button
-                    label={t('action.clearFilters')}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setYearFilter('all');
-                      setRatingFilter('0');
-                      setMultiOnly(false);
-                      setGenreFilter('all');
-                      setDurationFilter('all');
-                      setOriginFilter('all');
-                      setLanguageFilter('all');
-                      setSortOrder('default');
-                    }}
-                  />
-                )}
-              </HStack>
+                  {advanced && (
+                    <Switch
+                      label="Dublaj ve altyazı seçenekli"
+                      value={multiOnly}
+                      onChange={setMultiOnly}
+                    />
+                  )}
+                  {(hasFilters || sortOrder !== 'default') && (
+                    <Button
+                      label={t('action.clearFilters')}
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setYearFilter('all');
+                        setRatingFilter('0');
+                        setMultiOnly(false);
+                        setGenreFilter('all');
+                        setDurationFilter('all');
+                        setOriginFilter('all');
+                        setLanguageFilter('all');
+                        setSortOrder('default');
+                      }}
+                    />
+                  )}
+                </HStack>
+              </div>
             )}
           </VStack>
         )}
@@ -1203,9 +1381,9 @@ export function App() {
           <MediaGrid
             items={discoverItems}
             isLoading={
-              feedMode === 'latest'
+              effectiveFeedMode === 'latest'
                 ? isLatestLoading
-                : feedMode === 'recommended'
+                : effectiveFeedMode === 'recommended'
                   ? isRecommendedLoading
                   : isLoading
             }
@@ -1252,9 +1430,9 @@ export function App() {
               isLoading={
                 isSearchView
                   ? isSearching
-                  : feedMode === 'latest'
+                  : effectiveFeedMode === 'latest'
                     ? isLatestLoading
-                    : feedMode === 'recommended'
+                    : effectiveFeedMode === 'recommended'
                       ? isRecommendedLoading
                       : isLoading
               }
@@ -1269,6 +1447,7 @@ export function App() {
           </>
         )}
       </VStack>
+      </div>
 
       <Suspense fallback={null}>
         {isPanicOpen && <PanicSettings onClose={() => setIsPanicOpen(false)} />}

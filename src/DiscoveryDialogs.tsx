@@ -11,7 +11,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Center} from '@astryxdesign/core/Center';
 import {Icon} from '@astryxdesign/core/Icon';
-import {DownloadSimple, Play} from '@phosphor-icons/react';
+import {DownloadSimple, FolderOpen, Play} from '@phosphor-icons/react';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Link} from '@astryxdesign/core/Link';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -27,14 +27,18 @@ import {errorText} from './api';
 import {resolveTmdbRef, useTmdbKey} from './artwork';
 import {
   cancelDownload,
+  canPickDownloadFolder,
   deleteDownload,
   formatBytes,
   formatEta,
   listDownloads,
   attachDownloadSaveHandle,
+  pickDownloadFolder,
   requestDownloadSaveHandle,
+  resetDownloadFolder,
   saveDownloadToDevice,
   updateDownloadSettings,
+  useDownloadFolder,
   useDownloadSettings,
 } from './downloads';
 import type {DownloadItem} from './downloads';
@@ -461,6 +465,8 @@ export function DownloadsDialog({
 }) {
   const showToast = useToast();
   const settings = useDownloadSettings();
+  const folder = useDownloadFolder();
+  const folderPickerAvailable = canPickDownloadFolder();
   const [items, setItems] = useState<DownloadItem[] | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -522,10 +528,14 @@ export function DownloadsDialog({
     for (const item of items) {
       if (item.status === 'completed' && autoSaveIds.includes(item.id) && !autoSavedRef.current.has(item.id)) {
         autoSavedRef.current.add(item.id);
+        if (item.savedPath) {
+          showToast({body: `Dosya kaydedildi: ${item.savedPath}`, uniqueID: `saved-${item.id}`});
+          continue;
+        }
         void triggerSave(item);
       }
     }
-  }, [items, autoSaveIds, triggerSave]);
+  }, [items, autoSaveIds, triggerSave, showToast]);
 
   const totalBytes = useMemo(
     () => (items ?? []).reduce((sum, i) => sum + (Number.isFinite(i.bytesDownloaded) ? i.bytesDownloaded : 0), 0),
@@ -558,6 +568,31 @@ export function DownloadsDialog({
             <VStack gap={4}>
               <VStack gap={3}>
                 <Heading level={3}>İndirme ayarları</Heading>
+                <VStack gap={2}>
+                  <Text weight="semibold">Varsayılan indirme klasörü</Text>
+                  <Text type="supporting" color="secondary">
+                    {folder.label}
+                  </Text>
+                  {folderPickerAvailable && (
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="Varsayılan Klasör Seç"
+                        variant="secondary"
+                        size="sm"
+                        icon={<Icon icon={FolderOpen} />}
+                        onClick={() => void pickDownloadFolder().catch(() => undefined)}
+                      />
+                      {folder.isCustom && (
+                        <Button
+                          label="Varsayılana Dön"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => resetDownloadFolder()}
+                        />
+                      )}
+                    </HStack>
+                  )}
+                </VStack>
                 <Selector
                   label="Depolama sınırı"
                   description="Yeni çevrimdışı indirmeler için toplam disk üst sınırı."

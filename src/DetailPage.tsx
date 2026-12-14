@@ -306,6 +306,7 @@ function DetailBody({
         referer: choice.referer ?? fallback.referer,
         quality: choice.quality || fallback.quality,
         connections: choice.connections ?? 8,
+        saveToDevice: choice.saveToDevice ?? true,
       });
       attachDownloadSaveHandle(job.id, saveHandle);
       showToast({body: `IDM Hızlı İndirme başlatıldı (${choice.connections ?? 8}x bağlantı): ${dlTitle}`, uniqueID: 'detail-fast-dl'});

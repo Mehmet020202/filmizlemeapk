@@ -20,11 +20,15 @@ import {
   getProviderCookieStatus,
   getProviderHealth,
   getRecommendedCatalog,
+  getSeyirTurkStatus,
+  loginSeyirTurkAccount,
+  logoutSeyirTurkAccount,
+  restoreSeyirTurkAccount,
   searchCatalog,
   setAnizmCookie,
   setProviderCookie,
 } from '../server/catalog';
-import type {EpisodeItem, MediaItem} from '../server/catalog';
+import type {EpisodeItem, MediaItem, SeyirTurkSession} from '../server/catalog';
 import {getLiveChannels, loadIptvEpg, loadIptvList, loadIptvVod} from '../server/iptv';
 import type {EpgQuery, IptvSourceInput} from '../server/iptv';
 
@@ -114,13 +118,58 @@ async function readBodyAsJson(init?: RequestInit): Promise<Record<string, unknow
   return {};
 }
 
+interface NativeAppBridge {
+  getProviderSession?: (providerId: string) => string;
+  setProviderSession?: (providerId: string, cookie: string, userAgent: string) => void;
+  clearProviderSession?: (providerId: string) => void;
+  openProviderVerification?: (providerId: string, url: string) => boolean;
+  getSeyirTurkSession?: () => string;
+  setSeyirTurkSession?: (sessionJson: string) => void;
+  clearSeyirTurkSession?: () => void;
+}
+
 let installed = false;
 
 export function installAndroidBackend(): void {
   if (installed || typeof window === 'undefined') return;
-  const hasNativeApp = Boolean((window as unknown as {OzgurceizleApp?: unknown}).OzgurceizleApp);
-  if (!hasNativeApp) return;
+  const nativeApp = (window as unknown as {OzgurceizleApp?: NativeAppBridge}).OzgurceizleApp;
+  if (!nativeApp) return;
   installed = true;
+
+  // Hydrate persisted seyirTURK VIP session (never stores plaintext password)
+  try {
+    const rawSeyir = nativeApp.getSeyirTurkSession?.();
+    if (rawSeyir) {
+      const parsed = JSON.parse(rawSeyir) as Partial<SeyirTurkSession>;
+      if (parsed?.userId) {
+        restoreSeyirTurkAccount(parsed);
+      }
+    }
+  } catch {
+    // ignore invalid stored session
+  }
+
+  // Hydrate persisted provider sessions (e.g. hdfilmcehennemi.nl) before first catalog load
+  for (const pid of ['hdfilmcehennemi', 'anizm']) {
+    try {
+      const raw = nativeApp.getProviderSession?.(pid);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as {cookie?: string; userAgent?: string};
+      if (parsed.cookie && parsed.cookie.trim()) {
+        setProviderCookie(pid, parsed.cookie, parsed.userAgent);
+      }
+    } catch {
+      // ignore invalid stored session
+    }
+  }
+
+  window.addEventListener('ozgur:provider-session-updated', (ev: Event) => {
+    const detail = (ev as CustomEvent<{providerId?: string; cookie?: string; userAgent?: string}>).detail;
+    if (!detail?.providerId) return;
+    if (typeof detail.cookie === 'string') {
+      setProviderCookie(detail.providerId, detail.cookie, detail.userAgent);
+    }
+  });
 
   const originalFetch = window.fetch.bind(window);
 
@@ -140,7 +189,7 @@ export function installAndroidBackend(): void {
         headers,
         body,
         followRedirects,
-        timeoutMs: 12000,
+        timeoutMs: url.includes('fm.php') ? 28000 : 18000,
       }),
       signal: init?.signal,
     });
@@ -236,7 +285,10 @@ export function installAndroidBackend(): void {
       }
       if (p === '/api/ozgur/anizm/cookie' && method === 'POST') {
         const body = await readBodyAsJson(init);
-        setAnizmCookie(String(body.cookie ?? ''), typeof body.userAgent === 'string' ? body.userAgent : undefined);
+        const cookie = String(body.cookie ?? '');
+        const userAgent = typeof body.userAgent === 'string' ? body.userAgent : undefined;
+        setAnizmCookie(cookie, userAgent);
+        nativeApp.setProviderSession?.('anizm', cookie, userAgent ?? navigator.userAgent);
         return jsonResponse(getAnizmStatus());
       }
       if (p === '/api/ozgur/provider/status' && method === 'GET') {
@@ -246,12 +298,47 @@ export function installAndroidBackend(): void {
       if (p === '/api/ozgur/provider/cookie' && method === 'POST') {
         const body = await readBodyAsJson(init);
         const providerId = String(body.providerId ?? 'hdfilmcehennemi');
-        setProviderCookie(
-          providerId,
-          String(body.cookie ?? ''),
-          typeof body.userAgent === 'string' ? body.userAgent : undefined,
+        const cookie = String(body.cookie ?? '');
+        const userAgent = typeof body.userAgent === 'string' ? body.userAgent : undefined;
+        setProviderCookie(providerId, cookie, userAgent);
+        nativeApp.setProviderSession?.(providerId, cookie, userAgent ?? navigator.userAgent);
+        window.dispatchEvent(
+          new CustomEvent('ozgur:provider-session-updated', {
+            detail: {providerId, cookie, userAgent: userAgent ?? ''},
+          }),
         );
         return jsonResponse(getProviderCookieStatus(providerId));
+      }
+      if (p === '/api/ozgur/seyirturk/status' && method === 'GET') {
+        return jsonResponse(getSeyirTurkStatus());
+      }
+      if (p === '/api/ozgur/seyirturk/login' && method === 'POST') {
+        const body = await readBodyAsJson(init);
+        const username = String(body.username ?? '');
+        const password = String(body.password ?? '');
+        const res = await loginSeyirTurkAccount(username, password);
+        if (res.ok && res.session) {
+          nativeApp.setSeyirTurkSession?.(JSON.stringify(res.session));
+          window.dispatchEvent(
+            new CustomEvent('ozgur:provider-session-updated', {
+              detail: {providerId: 'hdfilmcehennemi'},
+            }),
+          );
+        }
+        return jsonResponse(
+          {ok: res.ok, error: res.error ?? null, status: res.status},
+          res.ok ? 200 : 401,
+        );
+      }
+      if (p === '/api/ozgur/seyirturk/logout' && method === 'POST') {
+        const status = logoutSeyirTurkAccount();
+        nativeApp.clearSeyirTurkSession?.();
+        window.dispatchEvent(
+          new CustomEvent('ozgur:provider-session-updated', {
+            detail: {providerId: 'hdfilmcehennemi'},
+          }),
+        );
+        return jsonResponse({ok: true, status});
       }
       if (p === '/api/ozgur/search' && method === 'GET') {
         const q = (urlObj.searchParams.get('q') ?? '').trim();

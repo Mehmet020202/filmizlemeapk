@@ -1,4 +1,20 @@
 import {serverFetch} from './httpFetch.ts';
+import {
+  clearSeyirTurkSession as clearSeyirTurkSessionRaw,
+  fetchSeyirTurkEpisodes,
+  fetchSeyirTurkHdfc2Rows,
+  fetchSeyirTurkStreamLinks,
+  formatSeyirLanguage,
+  getSeyirTurkStatus,
+  hasActiveSeyirTurkVip,
+  loginSeyirTurk as loginSeyirTurkRaw,
+  resolveSeyirTurkFmProxy,
+  restoreSeyirTurkSession as restoreSeyirTurkSessionRaw,
+} from './seyirturk.ts';
+import type {SeyirTurkLinkRow, SeyirTurkMovieRow, SeyirTurkSession, SeyirTurkStatus} from './seyirturk.ts';
+
+export {getSeyirTurkStatus};
+export type {SeyirTurkSession, SeyirTurkStatus};
 
 function isIP(host: string): 0 | 4 | 6 {
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
@@ -96,6 +112,7 @@ export const PROVIDERS: ProviderInfo[] = [
   {id: 'hdfilmcehennemi', name: 'HDFilmCehennemi.nl', supportsSeries: true},
   {id: 'dizilla', name: 'DiziGOM (Diziler)', supportsSeries: true},
   {id: 'anizm', name: 'Anizm.net', supportsSeries: true},
+  {id: 'tranimeizle', name: 'TRAnimeİzle', supportsSeries: true},
   {id: 'blender', name: 'Açık Sinema (HD)', supportsSeries: true},
   {id: 'archive', name: 'Internet Archive', supportsSeries: true},
   {id: 'belgesel', name: 'Açık Belgesel', supportsSeries: true},
@@ -505,14 +522,56 @@ const DEFAULT_UA =
 // ── Provider Cloudflare Cookie & Reachability Store ──
 const providerCookies = new Map<string, {cookie: string; userAgent: string}>();
 const providerCfBlockedUntil = new Map<string, number>();
+let hdfcActiveOrigin = 'https://www.hdfilmcehennemi2.biz';
+
+export function clearCatalogCache(_providerId?: string) {
+  cachedPopular = null;
+  cachedLatestByProvider.clear();
+  cachedRecommendedByProvider.clear();
+}
+
+export async function loginSeyirTurkAccount(username: string, password: string) {
+  const res = await loginSeyirTurkRaw(username, password);
+  if (res.ok) {
+    if (res.status.vipActive) {
+      hdfcActiveOrigin = 'seyirturk:hfilmcehennemi-2';
+    }
+    clearCatalogCache('hdfilmcehennemi');
+  }
+  return res;
+}
+
+export function restoreSeyirTurkAccount(raw: Partial<SeyirTurkSession> | null) {
+  restoreSeyirTurkSessionRaw(raw);
+  if (hasActiveSeyirTurkVip()) {
+    hdfcActiveOrigin = 'seyirturk:hfilmcehennemi-2';
+  }
+  clearCatalogCache('hdfilmcehennemi');
+}
+
+export function logoutSeyirTurkAccount() {
+  clearSeyirTurkSessionRaw();
+  if (hdfcActiveOrigin.startsWith('seyirturk:')) {
+    hdfcActiveOrigin = providerCookies.get('hdfilmcehennemi')?.cookie ? HDFC_NL_ORIGIN : HDFC_BIZ_ORIGIN;
+  }
+  clearCatalogCache('hdfilmcehennemi');
+  return getSeyirTurkStatus();
+}
 
 export function setProviderCookie(providerId: string, cookie: string, userAgent?: string) {
   const id = providerId.trim().toLowerCase();
-  providerCookies.set(id, {
-    cookie: cookie.trim(),
-    userAgent: userAgent?.trim() || DEFAULT_UA,
-  });
+  const cleanCookie = cookie.trim();
+  if (!cleanCookie) {
+    providerCookies.delete(id);
+    if (id === 'hdfilmcehennemi') hdfcActiveOrigin = HDFC_BIZ_ORIGIN;
+  } else {
+    providerCookies.set(id, {
+      cookie: cleanCookie,
+      userAgent: userAgent?.trim() || DEFAULT_UA,
+    });
+  }
   providerCfBlockedUntil.delete(id);
+  clearCatalogCache(id);
 }
 
 export function setAnizmCookie(cookie: string, userAgent?: string) {
@@ -529,10 +588,15 @@ export function getAnizmStatus() {
 
 export function getProviderCookieStatus(providerId: string) {
   const id = providerId.trim().toLowerCase();
+  const hasDirectCookie = Boolean(providerCookies.get(id)?.cookie);
+  const seyirVip = id === 'hdfilmcehennemi' && hasActiveSeyirTurkVip();
   return {
     providerId: id,
-    hasCookie: Boolean(providerCookies.get(id)?.cookie),
+    hasCookie: hasDirectCookie || seyirVip,
+    hasDirectCookie,
     cfBlocked: Date.now() < (providerCfBlockedUntil.get(id) ?? 0),
+    activeOrigin: id === 'hdfilmcehennemi' ? (seyirVip ? 'seyirturk:hfilmcehennemi-2' : hdfcActiveOrigin) : undefined,
+    seyirTurkVip: id === 'hdfilmcehennemi' ? seyirVip : undefined,
     health: providerHealthMap.get(id),
   };
 }
@@ -595,9 +659,21 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
 }
 
-function encodeHlsProxyUrl(targetUrl: string, referer: string): string {
+function decodeBase64Utf8(b64: string): string {
+  const cleaned = b64.replace(/\s+/g, '');
+  if (typeof globalThis.atob === 'function') {
+    const bin = globalThis.atob(cleaned);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  return Buffer.from(cleaned, 'base64').toString('utf8');
+}
+
+function encodeHlsProxyUrl(targetUrl: string, referer: string, cookie?: string): string {
   const qs = new URLSearchParams();
   if (referer) qs.set('ref', referer);
+  if (cookie) qs.set('ck', cookie);
   qs.set('url', targetUrl);
   return `/api/ozgur/hls-proxy?${qs.toString()}`;
 }
@@ -743,7 +819,72 @@ interface Hdf2Session {
 }
 let hdf2SessionCache: Hdf2Session | null = null;
 
+async function fetchHdfNlHtml(pathOrUrl: string, timeoutMs = 6500): Promise<{html: string; finalUrl: string} | null> {
+  const cfg = providerCookies.get('hdfilmcehennemi');
+  if (!cfg?.cookie) return null;
+  const url = pathOrUrl.startsWith('http')
+    ? pathOrUrl
+    : `${HDFC_NL_ORIGIN}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+  if (!isSafePublicHttpUrl(url)) return null;
+  const t0 = Date.now();
+  try {
+    const resp = await serverFetch(url, {
+      headers: {
+        'User-Agent': cfg.userAgent || DEFAULT_UA,
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+        Referer: `${HDFC_NL_ORIGIN}/`,
+        Cookie: cfg.cookie,
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - t0;
+    if (resp.status === 403 || resp.status === 503 || resp.headers.get('cf-mitigated') === 'challenge') {
+      providerCfBlockedUntil.set('hdfilmcehennemi', Date.now() + 5 * 60_000);
+      providerHealthMap.set('hdfilmcehennemi', {
+        id: 'hdfilmcehennemi',
+        name: 'HDFilmCehennemi.nl',
+        ok: true,
+        latencyMs,
+        lastError: 'hdfilmcehennemi.nl oturumu süresi doldu — yeniden doğrulayın',
+      });
+      return null;
+    }
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    if (/Attention Required!|Just a moment|cf-browser-verification|Bir dakika lütfen/i.test(html)) {
+      providerCfBlockedUntil.set('hdfilmcehennemi', Date.now() + 5 * 60_000);
+      providerHealthMap.set('hdfilmcehennemi', {
+        id: 'hdfilmcehennemi',
+        name: 'HDFilmCehennemi.nl',
+        ok: true,
+        latencyMs,
+        lastError: 'hdfilmcehennemi.nl oturumu süresi doldu — yeniden doğrulayın',
+      });
+      return null;
+    }
+    providerCfBlockedUntil.delete('hdfilmcehennemi');
+    hdfcActiveOrigin = HDFC_NL_ORIGIN;
+    providerHealthMap.set('hdfilmcehennemi', {
+      id: 'hdfilmcehennemi',
+      name: 'HDFilmCehennemi.nl',
+      ok: true,
+      latencyMs,
+      lastError: null,
+    });
+    return {html, finalUrl: resp.url || url};
+  } catch {
+    return null;
+  }
+}
+
 async function fetchHdf2Html(pathOrUrl: string, timeoutMs = 6500): Promise<{html: string; finalUrl: string} | null> {
+  if (/^https?:\/\/(?:www\.)?hdfilmcehennemi\.nl\//i.test(pathOrUrl)) {
+    return fetchHdfNlHtml(pathOrUrl, timeoutMs);
+  }
   const url = pathOrUrl.startsWith('http') ? pathOrUrl : `${HDFC_BIZ_ORIGIN}${pathOrUrl}`;
   if (!isSafePublicHttpUrl(url)) return null;
   try {
@@ -815,29 +956,38 @@ async function hdf2LoadMore(
   return null;
 }
 
+let hdf2GenreRefreshing = false;
 async function refreshHdf2GenreIndex(): Promise<void> {
-  if (Date.now() - hdf2GenreIndexAt < 5 * 60_000 && hdf2UrlGenreIndex.size >= 40) return;
-  const settled = await Promise.all(
-    HDFC_GENRE_SLUGS.map(async g => {
-      const res = await fetchHdf2Html(`/tur/${g.slug}/`, 5500);
-      return {label: g.label, html: res?.html ?? ''};
-    }),
-  );
-  for (const {label, html} of settled) {
-    if (!html) continue;
-    const linkRe = /<a[^>]+href="(https:\/\/www\.hdfilmcehennemi2\.biz\/[^"]+)"[^>]*class="[^"]*group\/poster/gi;
-    let m: RegExpExecArray | null;
-    while ((m = linkRe.exec(html)) !== null) {
-      const u = m[1];
-      const existing = hdf2UrlGenreIndex.get(u) ?? [];
-      if (!existing.includes(label)) {
-        existing.push(label);
-        hdf2UrlGenreIndex.set(u, existing);
+  if (hdf2GenreRefreshing || (Date.now() - hdf2GenreIndexAt < 10 * 60_000 && hdf2UrlGenreIndex.size >= 40)) return;
+  hdf2GenreRefreshing = true;
+  try {
+    for (let i = 0; i < HDFC_GENRE_SLUGS.length; i += 4) {
+      const batch = HDFC_GENRE_SLUGS.slice(i, i + 4);
+      const settled = await Promise.all(
+        batch.map(async g => {
+          const res = await fetchHdf2Html(`/tur/${g.slug}/`, 6000);
+          return {label: g.label, html: res?.html ?? ''};
+        }),
+      );
+      for (const {label, html} of settled) {
+        if (!html) continue;
+        const linkRe = /<a[^>]+href="(https:\/\/www\.hdfilmcehennemi2\.biz\/[^"]+)"[^>]*class="[^"]*group\/poster/gi;
+        let m: RegExpExecArray | null;
+        while ((m = linkRe.exec(html)) !== null) {
+          const u = m[1];
+          const existing = hdf2UrlGenreIndex.get(u) ?? [];
+          if (!existing.includes(label)) {
+            existing.push(label);
+            hdf2UrlGenreIndex.set(u, existing);
+          }
+        }
       }
     }
-  }
-  if (hdf2UrlGenreIndex.size > 0) {
-    hdf2GenreIndexAt = Date.now();
+    if (hdf2UrlGenreIndex.size > 0) {
+      hdf2GenreIndexAt = Date.now();
+    }
+  } finally {
+    hdf2GenreRefreshing = false;
   }
 }
 
@@ -857,16 +1007,18 @@ function parseHdf2DetailMeta(html: string, baseOrigin: string): ParsedDetailMeta
 
   const genres = Array.from(
     new Set(
-      [...mainHtml.matchAll(/href="[^"]*\/tur\/[^"]+"[^>]*>([\s\S]*?)<\/a>/gi)]
+      [...mainHtml.matchAll(/href="[^"]*\/(?:tur|category|kategori)\/[^"]+"[^>]*>([\s\S]*?)<\/a>/gi)]
         .map(m => decodeHtmlEntities(m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()))
-        .map(g => g.replace(/\s+Filmleri?$/i, '').trim())
-        .filter(Boolean),
+        .map(g => g.replace(/\s+(?:Filmleri?|İzle|Izle)$/i, '').trim())
+        .filter(g => g.length >= 2 && g.length <= 28 && !/^(?:film|dizi|tavsiye|yeni|imdb|yerli|yabancı)$/i.test(g)),
     ),
   ).slice(0, 6);
 
   const rawDesc =
-    /<meta[^>]+name="description"[^>]+content="([^"]*)"/i.exec(html)?.[1] ||
+    /<div[^>]+class="[^"]*post-info-content[^"]*"[^>]*>[\s\S]{0,600}?<p[^>]*>([\s\S]*?)<\/p>/i.exec(mainHtml)?.[1] ||
     /<p[^>]+class="[^"]*description[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(mainHtml)?.[1] ||
+    /<meta[^>]+property="og:description"[^>]+content="([^"]*)"/i.exec(html)?.[1] ||
+    /<meta[^>]+name="description"[^>]+content="([^"]*)"/i.exec(html)?.[1] ||
     '';
   const description = decodeHtmlEntities(rawDesc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 500) || null;
 
@@ -891,21 +1043,27 @@ function parseHdf2DetailMeta(html: string, baseOrigin: string): ParsedDetailMeta
 
   const epSeen = new Set<string>();
   const episodes: EpisodeItem[] = [];
-  const epRe = /href="((?:https?:\/\/[^"]+)?\/dizi\/[^"]*\/sezon-(\d+)\/bolum-(\d+)[^"]*)"/gi;
-  let epM: RegExpExecArray | null;
-  while ((epM = epRe.exec(mainHtml)) !== null) {
-    const rawHref = epM[1];
-    const absUrl = rawHref.startsWith('http') ? rawHref : `${baseOrigin}${rawHref.startsWith('/') ? '' : '/'}${rawHref}`;
-    if (epSeen.has(absUrl)) continue;
-    epSeen.add(absUrl);
-    const season = Number.parseInt(epM[2], 10) || 1;
-    const episode = Number.parseInt(epM[3], 10) || 1;
-    episodes.push({
-      title: `${season}. Sezon ${episode}. Bölüm`,
-      url: absUrl,
-      season,
-      episode,
-    });
+  const epPatterns = [
+    /href="((?:https?:\/\/[^"]+)?\/dizi\/[^"]*\/sezon-(\d+)\/bolum-(\d+)[^"]*)"/gi,
+    /href="((?:https?:\/\/[^"]+)?\/[^"]*?(?:sezon[-_]?(\d+)[-_\/]bolum[-_]?(\d+)|(\d+)[-_]sezon[-_](\d+)[-_]bolum)[^"]*)"/gi,
+  ];
+  for (const epRe of epPatterns) {
+    let epM: RegExpExecArray | null;
+    while ((epM = epRe.exec(mainHtml)) !== null) {
+      const rawHref = epM[1];
+      if (!rawHref || /\/(tur|kategori|category|etiket|oyuncu|yonetmen|yil)\//i.test(rawHref)) continue;
+      const absUrl = rawHref.startsWith('http') ? rawHref : `${baseOrigin}${rawHref.startsWith('/') ? '' : '/'}${rawHref}`;
+      if (epSeen.has(absUrl)) continue;
+      epSeen.add(absUrl);
+      const season = Number.parseInt(epM[2] || epM[4] || '1', 10) || 1;
+      const episode = Number.parseInt(epM[3] || epM[5] || '1', 10) || 1;
+      episodes.push({
+        title: `${season}. Sezon ${episode}. Bölüm`,
+        url: absUrl,
+        season,
+        episode,
+      });
+    }
   }
   episodes.sort((a, b) => a.season - b.season || a.episode - b.episode);
 
@@ -986,39 +1144,126 @@ function parseHdFilmCehennemiHtml(
 
   if (items.length > 0) return items;
 
-  // Fallback parser for legacy hdfilmcehennemi.nl card layout
-  const legacyRe =
-    /<a[^>]+href="(https?:\/\/(?:www\.)?hdfilmcehennemi[^"]+\/[^"]+)"[^>]*>[\s\S]{0,700}?<img[^>]+(?:data-src|src)="([^"]+)"[^>]*alt="([^"]+)"/gi;
-  while ((m = legacyRe.exec(html)) !== null && items.length < 36) {
-    const [, href, rawImg, rawTitle] = m;
-    if (!href || !rawTitle || seen.has(href) || /\/(kategori|etiket|iletisim|tur|yil)\//i.test(href)) continue;
-    seen.add(href);
-    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, ' ').replace(/izle$/i, '').trim();
-    const poster = rawImg.startsWith('http') ? rawImg : `${baseOrigin}${rawImg.startsWith('/') ? '' : '/'}${rawImg}`;
-    const isSeries = /\/dizi\//i.test(href);
-    const genres = isSeries ? ['Dram', 'Aksiyon'] : ['Aksiyon', 'Dram'];
-    const item: MediaItem = {
-      title,
-      originalTitle: title,
-      url: href,
-      poster,
-      year: String(new Date().getFullYear()),
-      rating: '7.5',
-      description: 'HDFilmCehennemi üzerinden canlı film içeriği.',
-      mediaType: isSeries ? 'series' : 'movie',
-      providerId: 'hdfilmcehennemi',
-      providerName: 'HDFilmCehennemi.nl',
-      addedDate: new Date(baseTime - items.length * 180_000).toISOString(),
-      externalUrl: href,
-      recommended: Boolean(opts.recommended),
-      episodes: [],
-      alternateMatches: [],
-      genres,
-    };
-    items.push(item);
-    dynamicItemCache.set(item.url, {item, meta: {genres, countries: ['Uluslararası']}});
-  }
-  return items;
+  // On hdfilmcehennemi.nl category pages, prefer <main> so sidebar widgets don't pollute the category order
+  const mainStartIdx = html.search(/<main\b/i);
+  const mainEndIdx = mainStartIdx !== -1 ? html.search(/<\/main>/i) : -1;
+  const scopedHtml =
+    mainStartIdx !== -1 && mainEndIdx > mainStartIdx ? html.slice(mainStartIdx, mainEndIdx) : html;
+
+  const parseNlCards = (sourceHtml: string): MediaItem[] => {
+    const nlOut: MediaItem[] = [];
+    const nlSeen = new Set<string>();
+    const nlCardRe = /<a([^>]+href="([^"]+)"[^>]*)>([\s\S]{0,2800}?)<\/a>/gi;
+    let nm: RegExpExecArray | null;
+    while ((nm = nlCardRe.exec(sourceHtml)) !== null && nlOut.length < 48) {
+      const [, attrs, rawHref, body] = nm;
+      if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) continue;
+      const href = rawHref.startsWith('http')
+        ? rawHref
+        : rawHref.startsWith('/')
+          ? `${baseOrigin}${rawHref}`
+          : `${baseOrigin}/${rawHref}`;
+      if (!href.startsWith(baseOrigin) || href === `${baseOrigin}/` || nlSeen.has(href)) continue;
+      if (
+        /\/(category|kategori|etiket|iletisim|tur|yil|oyuncu|yonetmen|ulke|page|wp-content|wp-admin|author|search|giris|kayit|kesfet|filmler|dizi-izle|yabanci-film-izle|yerli-film-izle|yeni-eklenenler|tavsiye-filmler)\/?(?:\?|$)/i.test(
+          href,
+        )
+      ) {
+        continue;
+      }
+      if (
+        /\/(category|kategori|etiket|tur|yil|oyuncu|yonetmen|ulke|page|wp-content|author)\//i.test(href) &&
+        !/\/dizi\//i.test(href)
+      ) {
+        continue;
+      }
+
+      const imgTag = /<img[^>]+>/i.exec(body)?.[0];
+      if (!imgTag) continue;
+      const imgUrlCandidates = [
+        /data-src="([^"]+)"/i.exec(imgTag)?.[1],
+        /data-lazy-src="([^"]+)"/i.exec(imgTag)?.[1],
+        /data-original="([^"]+)"/i.exec(imgTag)?.[1],
+        /src="([^"]+)"/i.exec(imgTag)?.[1],
+      ].filter(
+        (u): u is string =>
+          typeof u === 'string' && u.length > 0 && !/^data:image/i.test(u) && !/blank\.(gif|png)/i.test(u),
+      );
+      const rawImg = imgUrlCandidates[0];
+      if (!rawImg) continue;
+
+      const attrTitle = /\btitle="([^"]+)"/i.exec(attrs)?.[1];
+      const strongTitle =
+        /<strong[^>]*class="[^"]*poster-title[^"]*"[^>]*>([\s\S]*?)<\/strong>/i.exec(body)?.[1] ||
+        /<(?:h2|h3|h4)[^>]*>([\s\S]*?)<\/(?:h2|h3|h4)>/i.exec(body)?.[1] ||
+        /<span[^>]*class="[^"]*title[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(body)?.[1];
+      const altTitle = /\balt="([^"]+)"/i.exec(imgTag)?.[1];
+      const rawTitle = decodeHtmlEntities(
+        (strongTitle || attrTitle || altTitle || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim(),
+      );
+      if (!rawTitle || rawTitle.length < 2) continue;
+
+      nlSeen.add(href);
+      const title = rawTitle.replace(/\s+(?:full\s+)?(?:hd\s+)?izle$/i, '').trim();
+      const poster = rawImg.startsWith('http')
+        ? rawImg
+        : rawImg.startsWith('//')
+          ? `https:${rawImg}`
+          : `${baseOrigin}${rawImg.startsWith('/') ? '' : '/'}${rawImg}`;
+
+      const yearMatch =
+        /class="[^"]*poster-year[^"]*"[^>]*>\s*(19\d{2}|20\d{2})\s*</i.exec(body) ||
+        />\s*(19\d{2}|20\d{2})\s*<\/(?:span|div|small)>/i.exec(body);
+      const year = yearMatch?.[1] ?? null;
+
+      const ratingMatch =
+        /(?:imdb|rating)[^>]*>[\s\S]{0,60}?(\d(?:\.\d)?)\s*</i.exec(body) ||
+        />\s*(\d\.\d)\s*<\/(?:span|div)>/i.exec(body);
+      const rating = ratingMatch?.[1] ?? '7.4';
+
+      const audioBadgeMatch = /(?:Türkçe\s+Dublaj|Türkçe\s+Altyaz[ıi]|Dublaj\s*&\s*Altyaz[ıi]|Dublaj|Altyaz[ıi])/i.exec(body);
+      const audioBadge = audioBadgeMatch?.[0] ?? '';
+
+      const isSeries = Boolean(opts.forceSeries) || /\/dizi\//i.test(href) || /\bsezon\b/i.test(body);
+      const genres = isSeries ? ['Dram', 'Gerilim'] : ['Aksiyon', 'Dram'];
+      const isRecommended = Boolean(opts.recommended) || Number(rating) >= 7.8;
+
+      const item: MediaItem = {
+        title,
+        originalTitle: title,
+        url: href,
+        poster,
+        year,
+        rating,
+        description: audioBadge
+          ? `${title} · ${audioBadge} — HDFilmCehennemi.nl üzerinden canlı yayın.`
+          : `${title} — HDFilmCehennemi.nl üzerinden canlı yayın.`,
+        mediaType: isSeries ? 'series' : 'movie',
+        providerId: 'hdfilmcehennemi',
+        providerName: 'HDFilmCehennemi.nl',
+        addedDate: new Date(baseTime - nlOut.length * 180_000).toISOString(),
+        externalUrl: href,
+        recommended: isRecommended,
+        episodes: [],
+        alternateMatches: [],
+        genres,
+      };
+      nlOut.push(item);
+      const prev = dynamicItemCache.get(item.url);
+      dynamicItemCache.set(item.url, {
+        item: prev?.item?.episodes?.length
+          ? {...item, episodes: prev.item.episodes, description: prev.item.description || item.description}
+          : item,
+        meta: prev?.meta?.genres?.length && prev.meta.genres.length > 2 ? prev.meta : {genres, countries: ['Uluslararası']},
+        streams: prev?.streams,
+      });
+    }
+    return nlOut;
+  };
+
+  const mainParsed = parseNlCards(scopedHtml);
+  if (mainParsed.length >= 4 || scopedHtml === html) return mainParsed;
+  return parseNlCards(html);
 }
 
 const ITUNES_GENRE_TR: Record<string, string[]> = {
@@ -1286,6 +1531,314 @@ async function fetchHdFilmBridge(
   }
 }
 
+async function fetchHdFilmNlDirect(
+  mode: 'popular' | 'latest' | 'recommended' | 'search',
+  searchTerm: string,
+  safePage: number,
+): Promise<MediaItem[] | null> {
+  const cfg = providerCookies.get('hdfilmcehennemi');
+  if (!cfg?.cookie) return null;
+  const pageSuffix = safePage > 1 ? `page/${safePage}/` : '';
+  const now = Date.now();
+
+  if (mode === 'search') {
+    const q = searchTerm.trim();
+    if (!q) return [];
+    // 1. Try hdfilmcehennemi.nl's live search endpoint (POST /search/ or GET /search/?q=...)
+    try {
+      const resp = await serverFetch(`${HDFC_NL_ORIGIN}/search/`, {
+        method: 'POST',
+        headers: {
+          'User-Agent': cfg.userAgent || DEFAULT_UA,
+          Accept: 'application/json, text/plain, */*',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'fetch',
+          Referer: `${HDFC_NL_ORIGIN}/`,
+          Origin: HDFC_NL_ORIGIN,
+          Cookie: cfg.cookie,
+        },
+        body: new URLSearchParams({query: q}).toString(),
+        signal: AbortSignal.timeout(5500),
+      });
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text.trim().startsWith('{') || text.trim().startsWith('[')) {
+          const parsed = JSON.parse(text) as {
+            result?: Array<{
+              title?: string;
+              slug?: string;
+              url?: string;
+              poster?: string;
+              year?: string | number;
+              imdb?: string | number;
+              type?: string;
+              html?: string;
+            }>;
+            html?: string;
+          };
+          if (typeof parsed.html === 'string' && parsed.html.includes('<a')) {
+            const fromHtml = parseHdFilmCehennemiHtml(parsed.html, HDFC_NL_ORIGIN);
+            if (fromHtml.length > 0) {
+              hdfcActiveOrigin = HDFC_NL_ORIGIN;
+              return fromHtml;
+            }
+          }
+          if (Array.isArray(parsed.result) && parsed.result.length > 0) {
+            const out: MediaItem[] = [];
+            for (let i = 0; i < parsed.result.length; i += 1) {
+              const row = parsed.result[i];
+              if (row.html) {
+                out.push(...parseHdFilmCehennemiHtml(row.html, HDFC_NL_ORIGIN));
+                continue;
+              }
+              if (!row.title) continue;
+              const rawSlug = row.url || row.slug || '';
+              if (!rawSlug) continue;
+              const itemUrl = rawSlug.startsWith('http')
+                ? rawSlug
+                : `${HDFC_NL_ORIGIN}/${rawSlug.replace(/^\/+/, '')}`;
+              const isSeries = /dizi|series/i.test(`${row.type ?? ''} ${itemUrl}`);
+              const poster = row.poster
+                ? row.poster.startsWith('http')
+                  ? row.poster
+                  : `${HDFC_NL_ORIGIN}${row.poster.startsWith('/') ? '' : '/'}${row.poster}`
+                : '';
+              const genres = isSeries ? ['Dram', 'Gerilim'] : ['Aksiyon', 'Dram'];
+              const item: MediaItem = {
+                title: decodeHtmlEntities(row.title).trim(),
+                originalTitle: decodeHtmlEntities(row.title).trim(),
+                url: itemUrl,
+                poster,
+                year: row.year ? String(row.year) : null,
+                rating: row.imdb ? String(row.imdb) : '7.4',
+                description: `${row.title} — HDFilmCehennemi.nl canlı arama sonucu.`,
+                mediaType: isSeries ? 'series' : 'movie',
+                providerId: 'hdfilmcehennemi',
+                providerName: 'HDFilmCehennemi.nl',
+                addedDate: new Date(now - i * 180_000).toISOString(),
+                externalUrl: itemUrl,
+                recommended: Number(row.imdb ?? 0) >= 7.8,
+                episodes: [],
+                alternateMatches: [],
+                genres,
+              };
+              out.push(item);
+              dynamicItemCache.set(item.url, {item, meta: {genres, countries: ['Uluslararası']}});
+            }
+            if (out.length > 0) {
+              hdfcActiveOrigin = HDFC_NL_ORIGIN;
+              return out;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to GET /?s= below
+    }
+
+    const searchHtml = await fetchHdfNlHtml(`/?s=${encodeURIComponent(q)}`, 6000);
+    if (searchHtml?.html) {
+      const items = parseHdFilmCehennemiHtml(searchHtml.html, HDFC_NL_ORIGIN);
+      if (items.length > 0) return items;
+    }
+    return null;
+  }
+
+  if (mode === 'recommended') {
+    const recPaths = [
+      `/category/tavsiye-filmler-izle6/${pageSuffix}`,
+      `/tavsiye-filmler-izle/${pageSuffix}`,
+    ];
+    for (const p of recPaths) {
+      const res = await fetchHdfNlHtml(p, 7500);
+      if (res?.html) {
+        const parsed = parseHdFilmCehennemiHtml(res.html, HDFC_NL_ORIGIN, {
+          recommended: true,
+          baseTimeMs: now - (safePage - 1) * 24 * 180_000,
+        }).filter(item => item.mediaType === 'movie');
+        if (parsed.length > 0) return parsed;
+      }
+    }
+    return null;
+  }
+
+  if (mode === 'latest') {
+    if (safePage === 1) {
+      const [homeRes, latestRes, seriesRes] = await Promise.all([
+        fetchHdfNlHtml('/', 6500),
+        fetchHdfNlHtml('/yeni-eklenenler/', 6000),
+        fetchHdfNlHtml('/dizi-izle/', 6000),
+      ]);
+      const merged: MediaItem[] = [];
+      const seen = new Set<string>();
+      const buckets = [
+        latestRes?.html ? parseHdFilmCehennemiHtml(latestRes.html, HDFC_NL_ORIGIN, {baseTimeMs: now}) : [],
+        homeRes?.html ? parseHdFilmCehennemiHtml(homeRes.html, HDFC_NL_ORIGIN, {baseTimeMs: now - 30_000}) : [],
+        seriesRes?.html
+          ? parseHdFilmCehennemiHtml(seriesRes.html, HDFC_NL_ORIGIN, {forceSeries: true, baseTimeMs: now - 60_000})
+          : [],
+      ];
+      for (const list of buckets) {
+        for (const it of list) {
+          if (seen.has(it.url)) continue;
+          seen.add(it.url);
+          merged.push(it);
+        }
+      }
+      if (merged.length >= 4) return merged;
+      return null;
+    }
+    const pageRes = (await fetchHdfNlHtml(`/yeni-eklenenler/${pageSuffix}`, 6000)) || (await fetchHdfNlHtml(`/${pageSuffix}`, 6000));
+    if (pageRes?.html) {
+      const parsed = parseHdFilmCehennemiHtml(pageRes.html, HDFC_NL_ORIGIN, {
+        baseTimeMs: now - (safePage - 1) * 24 * 180_000,
+      });
+      if (parsed.length > 0) return parsed;
+    }
+    return null;
+  }
+
+  // mode === 'popular'
+  if (safePage === 1) {
+    const [homeRes, moviesRes, seriesRes] = await Promise.all([
+      fetchHdfNlHtml('/', 6500),
+      fetchHdfNlHtml('/yabanci-film-izle/', 6000),
+      fetchHdfNlHtml('/dizi-izle/', 6000),
+    ]);
+    const merged: MediaItem[] = [];
+    const seen = new Set<string>();
+    const buckets = [
+      homeRes?.html ? parseHdFilmCehennemiHtml(homeRes.html, HDFC_NL_ORIGIN, {baseTimeMs: now}) : [],
+      moviesRes?.html ? parseHdFilmCehennemiHtml(moviesRes.html, HDFC_NL_ORIGIN, {baseTimeMs: now - 30_000}) : [],
+      seriesRes?.html
+        ? parseHdFilmCehennemiHtml(seriesRes.html, HDFC_NL_ORIGIN, {forceSeries: true, baseTimeMs: now - 60_000})
+        : [],
+    ];
+    for (const list of buckets) {
+      for (const it of list) {
+        if (seen.has(it.url)) continue;
+        seen.add(it.url);
+        merged.push(it);
+      }
+    }
+    if (merged.length >= 4) return merged;
+    return null;
+  }
+
+  const pageRes = await fetchHdfNlHtml(`/${pageSuffix}`, 6000);
+  if (pageRes?.html) {
+    const parsed = parseHdFilmCehennemiHtml(pageRes.html, HDFC_NL_ORIGIN, {
+      baseTimeMs: now - (safePage - 1) * 24 * 180_000,
+    });
+    if (parsed.length > 0) return parsed;
+  }
+  return null;
+}
+
+function seyirRowToMediaItem(
+  row: SeyirTurkMovieRow,
+  mediaType: MediaType,
+  idx: number,
+  baseTimeMs: number,
+  recommendedMode = false,
+): MediaItem | null {
+  const id = String(row.ID ?? '').trim();
+  const title = decodeHtmlEntities(String(row.Name ?? '')).replace(/-\(4K\)/gi, '').trim();
+  if (!id || id === '0' || !title) return null;
+  const url = `ozgur://seyirturk/${mediaType}/${id}`;
+  const rawPoster = String(row.Image ?? '').trim();
+  const poster = rawPoster.replace(/^http:\/\//i, 'https://');
+  const relDate = String(row.ReleaseDate ?? '');
+  const yearMatch = /^(19\d{2}|20\d{2})/.exec(relDate);
+  const year = yearMatch && yearMatch[1] !== '1900' ? yearMatch[1] : null;
+  const ratingNum = Number.parseFloat(String(row.IMDBScore ?? ''));
+  const rating = Number.isFinite(ratingNum) && ratingNum > 0 ? ratingNum.toFixed(1) : '7.4';
+  const rawGenres = String(row.Genres ?? '')
+    .split(/[,/|]+/)
+    .map(g => g.trim())
+    .filter(g => g.length >= 2 && !/^na$/i.test(g));
+  const genres = rawGenres.length > 0 ? rawGenres.slice(0, 5) : mediaType === 'series' ? ['Dram', 'Gerilim'] : ['Aksiyon', 'Dram'];
+  const langBadge = formatSeyirLanguage(row.Language);
+  const cleanSummary = decodeHtmlEntities(String(row.Summary ?? '')).replace(/\[\/?[^\]]+\]/g, '').trim();
+  const description = [langBadge, cleanSummary].filter(Boolean).join(' · ') || `${title} — Hdfilmcehennemi-2 (seyirTURK).`;
+  const durationMinutes = Number.parseInt(String(row.Runtime ?? ''), 10) || undefined;
+
+  const item: MediaItem = {
+    title,
+    originalTitle: title,
+    url,
+    poster,
+    year,
+    rating,
+    description,
+    mediaType,
+    providerId: 'hdfilmcehennemi',
+    providerName: 'HDFilmCehennemi.nl',
+    addedDate: new Date(baseTimeMs - idx * 180_000).toISOString(),
+    externalUrl: null,
+    recommended: recommendedMode || (Number.isFinite(ratingNum) && ratingNum >= 7.7),
+    episodes: [],
+    alternateMatches: [],
+    genres,
+  };
+  const prev = dynamicItemCache.get(url);
+  dynamicItemCache.set(url, {
+    item: prev?.item?.episodes?.length ? {...item, episodes: prev.item.episodes} : item,
+    meta: {genres, countries: ['Uluslararası'], durationMinutes},
+    streams: prev?.streams,
+  });
+  return item;
+}
+
+async function fetchSeyirTurkHdfc2Catalog(
+  mode: 'popular' | 'latest' | 'recommended' | 'search',
+  searchTerm: string,
+  safePage: number,
+  t0: number,
+): Promise<MediaItem[] | null> {
+  if (!hasActiveSeyirTurkVip()) return null;
+  const res = await fetchSeyirTurkHdfc2Rows(mode, searchTerm, safePage);
+  if (!res || res.vipBlocked) return null;
+
+  const baseTimeMs = Date.now() - (safePage - 1) * 48 * 180_000;
+  const movieItems = res.movies
+    .map((r, i) => seyirRowToMediaItem(r, 'movie', i, baseTimeMs, mode === 'recommended'))
+    .filter((x): x is MediaItem => Boolean(x));
+  const seriesItems = res.series
+    .map((r, i) => seyirRowToMediaItem(r, 'series', i, baseTimeMs - 60_000, mode === 'recommended'))
+    .filter((x): x is MediaItem => Boolean(x));
+
+  let combined: MediaItem[] = [];
+  if (mode === 'recommended') {
+    combined = [...movieItems].sort((a, b) => Number(b.rating ?? 0) - Number(a.rating ?? 0));
+  } else {
+    const seen = new Set<string>();
+    const max = Math.max(movieItems.length, seriesItems.length);
+    for (let i = 0; i < max; i += 1) {
+      if (movieItems[i] && !seen.has(movieItems[i].url)) {
+        seen.add(movieItems[i].url);
+        combined.push(movieItems[i]);
+      }
+      if (seriesItems[i] && !seen.has(seriesItems[i].url)) {
+        seen.add(seriesItems[i].url);
+        combined.push(seriesItems[i]);
+      }
+    }
+  }
+
+  if (combined.length === 0) return null;
+  hdfcActiveOrigin = 'seyirturk:hfilmcehennemi-2';
+  providerCfBlockedUntil.delete('hdfilmcehennemi');
+  providerHealthMap.set('hdfilmcehennemi', {
+    id: 'hdfilmcehennemi',
+    name: 'HDFilmCehennemi.nl',
+    ok: true,
+    latencyMs: Date.now() - t0,
+    lastError: null,
+  });
+  return combined;
+}
+
 async function fetchHdFilmCehennemi(
   mode: 'popular' | 'latest' | 'recommended' | 'search',
   searchTerm = '',
@@ -1293,25 +1846,50 @@ async function fetchHdFilmCehennemi(
 ): Promise<MediaItem[]> {
   const safePage = Math.max(1, page);
   const t0 = Date.now();
+  const hasNlCookie = Boolean(providerCookies.get('hdfilmcehennemi')?.cookie);
+
+  // For "Tavsiye Filmler", ALWAYS prioritize the exact https://www.hdfilmcehennemi.nl/category/tavsiye-filmler-izle6/ list first when verified
+  if (mode === 'recommended' && hasNlCookie) {
+    const nlRec = await fetchHdFilmNlDirect('recommended', searchTerm, safePage).catch(() => null);
+    if (nlRec && nlRec.length > 0) {
+      hdfcActiveOrigin = HDFC_NL_ORIGIN;
+      return nlRec;
+    }
+  }
+
+  // 0. Priority 1: Authenticated seyirTURK VIP account (Hdfilmcehennemi-2 / hdfilmcehennemi.nl)
+  if (hasActiveSeyirTurkVip()) {
+    const seyirItems = await fetchSeyirTurkHdfc2Catalog(mode, searchTerm, safePage, t0).catch(() => null);
+    if (seyirItems && seyirItems.length > 0) {
+      return seyirItems;
+    }
+  }
+
+  // 1. Priority 2: Direct https://www.hdfilmcehennemi.nl when user session cookie is active
+  if (hasNlCookie) {
+    const nlItems = await fetchHdFilmNlDirect(mode, searchTerm, safePage).catch(() => null);
+    if (nlItems && nlItems.length > 0) {
+      hdfcActiveOrigin = HDFC_NL_ORIGIN;
+      return nlItems;
+    }
+  }
+
+  // 2. Seamless mirror fallback: https://www.hdfilmcehennemi2.biz
+  const markBizFallback = () => {
+    hdfcActiveOrigin = HDFC_BIZ_ORIGIN;
+    if (!hasNlCookie) {
+      providerCfBlockedUntil.delete('hdfilmcehennemi');
+    }
+    providerHealthMap.set('hdfilmcehennemi', {
+      id: 'hdfilmcehennemi',
+      name: 'HDFilmCehennemi.nl',
+      ok: true,
+      latencyMs: Date.now() - t0,
+      lastError: hasNlCookie ? 'hdfilmcehennemi.nl oturumu yenilenmeli — yedek kaynak aktif' : null,
+    });
+  };
 
   try {
-    if (mode === 'recommended') {
-      const categoryPath = `/category/tavsiye-filmler-izle6/${safePage > 1 ? `page/${safePage}/` : ''}`;
-      const categoryHtml = await tryDirectCloudflareSite(
-        'hdfilmcehennemi',
-        'HDFilmCehennemi.nl',
-        HDFC_NL_ORIGIN,
-        categoryPath,
-        'HDFilmCehennemi tavsiye filmleri sayfası erişilemedi',
-        true,
-      );
-      if (categoryHtml) {
-        const movies = parseHdFilmCehennemiHtml(categoryHtml, HDFC_NL_ORIGIN, {recommended: true})
-          .filter(item => item.mediaType === 'movie');
-        if (movies.length > 0) return movies;
-      }
-    }
-
     if (mode === 'search') {
       const q = searchTerm.trim();
       if (!q) return [];
@@ -1368,33 +1946,19 @@ async function fetchHdFilmCehennemi(
           items.push(item);
           dynamicItemCache.set(item.url, {item, meta: {genres, countries: ['Uluslararası']}});
         }
-        providerCfBlockedUntil.delete('hdfilmcehennemi');
-        providerHealthMap.set('hdfilmcehennemi', {
-          id: 'hdfilmcehennemi',
-          name: 'HDFilmCehennemi.nl',
-          ok: true,
-          latencyMs: Date.now() - t0,
-          lastError: null,
-        });
+        markBizFallback();
         if (items.length > 0) return items;
       }
     }
 
     if (mode === 'recommended') {
-      await refreshHdf2GenreIndex();
+      void refreshHdf2GenreIndex();
       if (safePage === 1) {
         const res = await fetchHdf2Html('/kategori/tavsiye-filmleri-izle/');
         if (res?.html) {
           const parsed = parseHdFilmCehennemiHtml(res.html, HDFC_BIZ_ORIGIN, {recommended: true});
           if (parsed.length > 0) {
-            providerCfBlockedUntil.delete('hdfilmcehennemi');
-            providerHealthMap.set('hdfilmcehennemi', {
-              id: 'hdfilmcehennemi',
-              name: 'HDFilmCehennemi.nl',
-              ok: true,
-              latencyMs: Date.now() - t0,
-              lastError: null,
-            });
+            markBizFallback();
             return parsed;
           }
         }
@@ -1414,7 +1978,7 @@ async function fetchHdFilmCehennemi(
     }
 
     if (mode === 'latest') {
-      await refreshHdf2GenreIndex();
+      void refreshHdf2GenreIndex();
       if (safePage === 1) {
         const now = Date.now();
         const [moviesRes, homeRes, seriesRes] = await Promise.all([
@@ -1457,14 +2021,7 @@ async function fetchHdFilmCehennemi(
           }
         }
         if (combined.length > 0) {
-          providerCfBlockedUntil.delete('hdfilmcehennemi');
-          providerHealthMap.set('hdfilmcehennemi', {
-            id: 'hdfilmcehennemi',
-            name: 'HDFilmCehennemi.nl',
-            ok: true,
-            latencyMs: Date.now() - t0,
-            lastError: null,
-          });
+          markBizFallback();
           return combined;
         }
       } else {
@@ -1490,7 +2047,7 @@ async function fetchHdFilmCehennemi(
     }
 
     if (mode === 'popular') {
-      await refreshHdf2GenreIndex();
+      void refreshHdf2GenreIndex();
       if (safePage === 1) {
         const now = Date.now();
         const [filmlerRes, homeRes, tavsiyeRes, topRes, diziRes] = await Promise.all([
@@ -1536,14 +2093,7 @@ async function fetchHdFilmCehennemi(
           merged.push(it);
         }
         if (merged.length > 0) {
-          providerCfBlockedUntil.delete('hdfilmcehennemi');
-          providerHealthMap.set('hdfilmcehennemi', {
-            id: 'hdfilmcehennemi',
-            name: 'HDFilmCehennemi.nl',
-            ok: true,
-            latencyMs: Date.now() - t0,
-            lastError: null,
-          });
+          markBizFallback();
           return merged;
         }
       } else {
@@ -1574,31 +2124,7 @@ async function fetchHdFilmCehennemi(
       }
     }
   } catch {
-    // Fall through to optional .nl cookie or bridge
-  }
-
-  // Optional fallback to user-cookie hdfilmcehennemi.nl if configured
-  if (providerCookies.get('hdfilmcehennemi')?.cookie) {
-    const pageSuffix = safePage > 1 ? `page/${safePage}/` : '';
-    const pathUrl =
-      mode === 'latest'
-        ? `/yeni-eklenenler/${pageSuffix}`
-        : mode === 'recommended'
-          ? `/category/tavsiye-filmler-izle6/${pageSuffix}`
-          : mode === 'search'
-            ? `/?s=${encodeURIComponent(searchTerm)}`
-            : `/${pageSuffix}`;
-    const html = await tryDirectCloudflareSite(
-      'hdfilmcehennemi',
-      'HDFilmCehennemi.nl',
-      HDFC_NL_ORIGIN,
-      pathUrl,
-      'Cloudflare engeli aktif · Sinema köprüsü gösteriliyor',
-    );
-    if (html) {
-      const parsed = parseHdFilmCehennemiHtml(html, HDFC_NL_ORIGIN, {recommended: mode === 'recommended'});
-      if (parsed.length >= 4) return parsed;
-    }
+    // Fall through to bridge
   }
 
   return fetchHdFilmBridge(mode, searchTerm, safePage);
@@ -1824,7 +2350,8 @@ async function fetchTvMazeSeries(
 }
 
 // ── Anizm.com.tr Live Scraper (+ AniList fallback) ──
-const ANIZM_ORIGIN = 'https://anizm.net';
+const ANIZM_ORIGIN = 'https://anizm.com.tr';
+const ANIZM_NET_ORIGIN = 'https://anizm.net';
 
 const ANIZM_GENRE_CATEGORIES: Array<{id: number; label: string}> = [
   {id: 2, label: 'Aksiyon'},
@@ -1866,33 +2393,48 @@ function lookupAnizmGenres(url: string): string[] {
 }
 
 async function fetchAnizmComTrHtml(pathOrUrl: string, timeoutMs = 6500): Promise<string | null> {
-  const url = pathOrUrl.startsWith('http') ? pathOrUrl : `${ANIZM_ORIGIN}${pathOrUrl}`;
-  if (!isSafePublicHttpUrl(url)) return null;
-  try {
-    const cfg = providerCookies.get('anizm');
-    const headers: Record<string, string> = {
-      'User-Agent': cfg?.userAgent || DEFAULT_UA,
-      Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
-      Referer: `${ANIZM_ORIGIN}/`,
-    };
-    if (cfg?.cookie) headers.Cookie = cfg.cookie;
-    const resp = await serverFetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
-    if (!resp.ok) {
-      if (resp.status === 403 || resp.status === 503 || resp.headers.get('cf-mitigated') === 'challenge') {
-        providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
+  const cfg = providerCookies.get('anizm');
+  const origins = cfg?.cookie ? [ANIZM_NET_ORIGIN, ANIZM_ORIGIN] : [ANIZM_ORIGIN, ANIZM_NET_ORIGIN];
+  const relPath = pathOrUrl.startsWith('http')
+    ? pathOrUrl.replace(/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)/i, '') || '/'
+    : pathOrUrl.startsWith('/')
+      ? pathOrUrl
+      : `/${pathOrUrl}`;
+
+  let cfHit = false;
+  for (const origin of origins) {
+    const url = `${origin}${relPath}`;
+    if (!isSafePublicHttpUrl(url)) continue;
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': cfg?.userAgent || DEFAULT_UA,
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
+        Referer: `${origin}/`,
+      };
+      if (cfg?.cookie && origin === ANIZM_NET_ORIGIN) headers.Cookie = cfg.cookie;
+      const resp = await serverFetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
+      if (!resp.ok) {
+        if (resp.status === 403 || resp.status === 503 || resp.headers.get('cf-mitigated') === 'challenge') {
+          cfHit = true;
+        }
+        continue;
       }
-      return null;
+      const html = await resp.text();
+      if (/Attention Required!|Just a moment|cf-browser-verification/i.test(html)) {
+        cfHit = true;
+        continue;
+      }
+      providerCfBlockedUntil.delete('anizm');
+      return html;
+    } catch {
+      // try next mirror
     }
-    const html = await resp.text();
-    if (/Attention Required!|Just a moment|cf-browser-verification/i.test(html)) {
-      providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
-      return null;
-    }
-    return html;
-  } catch {
-    return null;
   }
+  if (cfHit) {
+    providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
+  }
+  return null;
 }
 
 async function refreshAnizmGenreIndex(): Promise<void> {
@@ -1945,11 +2487,19 @@ function parseAnizmYenilerCards(html: string, baseTimeMs = Date.now()): MediaIte
     const titleM = /<h3[^>]*>([\s\S]*?)<\/h3>/i.exec(block);
     const plainText = decodeHtmlEntities(block.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
     const episodeMatch = plainText.match(/\b(\d+\s*\.?\s*(?:Bölüm|Bölümü)(?:\s+Final)?(?:\s*\([^)]*\))?)/i);
-    const title = decodeHtmlEntities((titleM?.[1] || (card.fallback && episodeMatch ? plainText.slice(0, episodeMatch.index) : plainText)).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
-    if (!title) continue;
+    const seriesTitle = decodeHtmlEntities(
+      (titleM?.[1] || (card.fallback && episodeMatch ? plainText.slice(0, episodeMatch.index) : plainText))
+        .replace(/<[^>]+>/g, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    );
+    if (!seriesTitle) continue;
 
-    const epM = /<span[^>]*>([\s\S]*?)<\/span>/i.exec(block);
-    const epLabel = epM ? decodeHtmlEntities(epM[1].replace(/<[^>]+>/g, '').trim()) : episodeMatch?.[1] || 'Yeni Bölüm';
+    const epM =
+      /<\/h3>\s*<span[^>]*>([\s\S]*?)<\/span>/i.exec(block) ||
+      /v3-card-copy[^>]*>[\s\S]*?<span[^>]*>([\s\S]*?)<\/span>/i.exec(block);
+    const rawEpText = epM ? decodeHtmlEntities(epM[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()) : '';
+    const epLabel = rawEpText || episodeMatch?.[1] || 'Yeni Bölüm';
     const whenM = /<small[^>]*class="[^"]*v3-episode-added-at[^"]*"[^>]*>([\s\S]*?)<\/small>/i.exec(block);
     const whenLabel = whenM ? decodeHtmlEntities(whenM[1].replace(/<[^>]+>/g, '').trim()) : '';
 
@@ -1967,14 +2517,15 @@ function parseAnizmYenilerCards(html: string, baseTimeMs = Date.now()): MediaIte
     seen.add(url);
     const genres = lookupAnizmGenres(url);
     const descParts = [epLabel, whenLabel].filter(Boolean).join(' · ');
+    const displayTitle = epLabel ? `${seriesTitle} · ${epLabel}` : seriesTitle;
     const item: MediaItem = {
-      title,
-      originalTitle: title,
+      title: displayTitle,
+      originalTitle: seriesTitle,
       url,
       poster,
       year: String(new Date().getFullYear()),
       rating: '8.2',
-      description: `${descParts} — Anizm.net yeni eklenen bölüm.`,
+      description: `${descParts} — Anizm yeni eklenen bölüm.`,
       mediaType: 'series',
       providerId: 'anizm',
       providerName: 'Anizm.net',
@@ -2306,7 +2857,7 @@ async function extractAnizmComTrStream(episodeUrl: string): Promise<StreamVarian
 
   const translators: Array<{apiUrl: string; name: string}> = [];
   const seenTr = new Set<string>();
-  const trRe = /<button[^>]*data-sources="([^"]+)"[^>]*>([\s\S]{0,200}?)<\/button>/gi;
+  const trRe = /<button[^>]*data-sources="([^"]+)"[^>]*>([\s\S]{0,800}?)<\/button>/gi;
   let tm: RegExpExecArray | null;
   while ((tm = trRe.exec(html)) !== null && translators.length < 4) {
     const raw = tm[1];
@@ -2628,7 +3179,7 @@ async function fetchAnizm(
   if (mode === 'search') {
     const q = searchTerm.trim();
     if (!q) return [];
-    await refreshAnizmGenreIndex();
+    void refreshAnizmGenreIndex();
     const html = await fetchAnizmComTrHtml(`/arama?q=${encodeURIComponent(q)}`, 6500);
     if (html) {
       const parsed = parseAnizmCatalogCards(html);
@@ -2660,7 +3211,7 @@ async function fetchAnizm(
     });
     return [];
   } else {
-    await refreshAnizmGenreIndex();
+    void refreshAnizmGenreIndex();
     const sortParam = 'rating_desc';
     const [aramaHtml, movieHtml] = await Promise.all([
       fetchAnizmComTrHtml(`/arama?sirala=${sortParam}&sayfa=${safePage}`, 6500),
@@ -2704,6 +3255,425 @@ async function fetchAnizm(
   return queryAniList(mode, searchTerm, safePage);
 }
 
+// ── TRAnimeİzle Live Provider (https://www.tranimeizle.live) ──
+const TRANIME_ORIGIN = 'https://www.tranimeizle.live';
+
+interface TrAnimeApiItem {
+  id?: string;
+  slug?: string;
+  title?: {primary?: string | null; romaji?: string | null; english?: string | null};
+  synopsis?: string | null;
+  totalEpisodes?: number | null;
+  averageScore?: number | null;
+  year?: number | string | null;
+  type?: string | null;
+  posterUrl?: string | null;
+  genres?: Array<{name?: string | null}>;
+}
+
+interface TrAnimeEpisodeRow {
+  slug?: string;
+  number?: number | null;
+  title?: string | null;
+  naming?: {titleTr?: string | null; titleEn?: string | null; legacyLabel?: string | null};
+}
+
+function decodeNuxtPayload(arr: unknown[], idx: unknown, depth = 0): unknown {
+  if (depth > 9 || typeof idx !== 'number' || idx < 0 || idx >= arr.length) return idx;
+  const val = arr[idx];
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    if (
+      typeof val[0] === 'string' &&
+      (val[0] === 'ShallowReactive' || val[0] === 'Reactive' || val[0] === 'Ref' || val[0] === 'EmptyRef')
+    ) {
+      return decodeNuxtPayload(arr, val[1], depth + 1);
+    }
+    return val.map(x => (typeof x === 'number' ? decodeNuxtPayload(arr, x, depth + 1) : x));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = typeof v === 'number' ? decodeNuxtPayload(arr, v, depth + 1) : v;
+  }
+  return out;
+}
+
+function parseNuxtData(html: string): Record<string, unknown> | null {
+  const m = /<script[^>]+id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (!m) return null;
+  try {
+    const arr = JSON.parse(m[1]) as unknown[];
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    const root = decodeNuxtPayload(arr, 0) as {data?: Record<string, unknown>} | null;
+    return root?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function trAnimeApiToMediaItem(row: TrAnimeApiItem, index: number, baseTimeMs: number, recommended = false): MediaItem | null {
+  const slug = row.slug?.trim();
+  const title = (row.title?.primary || row.title?.english || row.title?.romaji || '').trim();
+  if (!slug || !title) return null;
+  const url = `${TRANIME_ORIGIN}/anime/${slug}`;
+  const rawPoster = row.posterUrl?.trim() || '';
+  const poster = rawPoster
+    ? rawPoster.startsWith('http')
+      ? rawPoster
+      : `${TRANIME_ORIGIN}${rawPoster.startsWith('/') ? '' : '/'}${rawPoster}`
+    : '';
+  const isMovie = String(row.type || '').toUpperCase() === 'MOVIE';
+  const score = typeof row.averageScore === 'number' && row.averageScore > 0 ? row.averageScore.toFixed(1) : '8.0';
+  const desc = row.synopsis
+    ? decodeHtmlEntities(row.synopsis.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 360)
+    : `${title} — TRAnimeİzle Türkçe altyazılı anime.`;
+  const genres = Array.from(
+    new Set([
+      'Anime',
+      ...(row.genres ?? []).map(g => normalizeAnizmGenre(g.name || '')).filter(Boolean),
+    ]),
+  ).slice(0, 6);
+  const item: MediaItem = {
+    title,
+    originalTitle: (row.title?.english || row.title?.romaji || title).trim(),
+    url,
+    poster,
+    year: row.year ? String(row.year).slice(0, 4) : null,
+    rating: score,
+    description: desc,
+    mediaType: isMovie ? 'movie' : 'series',
+    providerId: 'tranimeizle',
+    providerName: 'TRAnimeİzle',
+    addedDate: new Date(baseTimeMs - index * 180_000).toISOString(),
+    externalUrl: url,
+    recommended: recommended || Number(score) >= 8.0,
+    episodes: [],
+    alternateMatches: [],
+    genres,
+  };
+  const prev = dynamicItemCache.get(item.url);
+  dynamicItemCache.set(item.url, {
+    item: prev?.item?.episodes?.length ? {...item, episodes: prev.item.episodes} : item,
+    meta: {genres, countries: ['Japonya'], durationMinutes: isMovie ? 105 : 24},
+    streams: prev?.streams,
+  });
+  return item;
+}
+
+async function fetchTrAnimeIzle(
+  mode: 'popular' | 'latest' | 'recommended' | 'search',
+  searchTerm = '',
+  page = 1,
+): Promise<MediaItem[]> {
+  const safePage = Math.max(1, page);
+  const t0 = Date.now();
+  const baseHeaders: Record<string, string> = {
+    'User-Agent': DEFAULT_UA,
+    Accept: 'application/json, text/html;q=0.9',
+    'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
+    Referer: `${TRANIME_ORIGIN}/`,
+  };
+
+  try {
+    if (mode === 'search') {
+      const q = searchTerm.trim();
+      if (!q) return [];
+      const resp = await serverFetch(`${TRANIME_ORIGIN}/api/search/anime?q=${encodeURIComponent(q)}`, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!resp.ok) throw new Error(`TRAnimeİzle HTTP ${resp.status}`);
+      const json = (await resp.json()) as {items?: TrAnimeApiItem[]};
+      const items = (json.items ?? [])
+        .map((row, idx) => trAnimeApiToMediaItem(row, idx, Date.now()))
+        .filter((x): x is MediaItem => x !== null);
+      providerHealthMap.set('tranimeizle', {
+        id: 'tranimeizle',
+        name: 'TRAnimeİzle',
+        ok: true,
+        latencyMs: Date.now() - t0,
+        lastError: null,
+      });
+      return items;
+    }
+
+    if (mode === 'latest' && safePage === 1) {
+      try {
+        const homeResp = await serverFetch(`${TRANIME_ORIGIN}/`, {
+          headers: baseHeaders,
+          signal: AbortSignal.timeout(7000),
+        });
+        if (homeResp.ok) {
+          const data = parseNuxtData(await homeResp.text());
+          const latestEps: MediaItem[] = [];
+          const seen = new Set<string>();
+          if (data) {
+            for (const val of Object.values(data)) {
+              const bucket = (val as {items?: Array<{anime?: TrAnimeApiItem; episode?: TrAnimeEpisodeRow}>} | null)?.items;
+              if (!Array.isArray(bucket) || bucket.length === 0) continue;
+              const first = bucket[0];
+              if (!first || typeof first !== 'object' || !first.anime || !first.episode) continue;
+              for (let idx = 0; idx < bucket.length; idx += 1) {
+                const entry = bucket[idx];
+                const epSlug = entry.episode?.slug?.trim();
+                const seriesTitle = (entry.anime?.title?.primary || entry.anime?.title?.english || '').trim();
+                if (!epSlug || !seriesTitle) continue;
+                const epUrl = `${TRANIME_ORIGIN}/${epSlug.replace(/^\/+/, '')}`;
+                if (seen.has(epUrl)) continue;
+                seen.add(epUrl);
+                const epNum = Number(entry.episode?.number) || 1;
+                const epLabel = `${epNum}. Bölüm`;
+                const rawPoster = entry.anime?.posterUrl?.trim() || '';
+                const poster = rawPoster
+                  ? rawPoster.startsWith('http')
+                    ? rawPoster
+                    : `${TRANIME_ORIGIN}${rawPoster.startsWith('/') ? '' : '/'}${rawPoster}`
+                  : '';
+                const genres = ['Anime', 'Animasyon'];
+                const item: MediaItem = {
+                  title: `${seriesTitle} · ${epLabel}`,
+                  originalTitle: seriesTitle,
+                  url: epUrl,
+                  poster,
+                  year: entry.anime?.year ? String(entry.anime.year).slice(0, 4) : String(new Date().getFullYear()),
+                  rating:
+                    typeof entry.anime?.averageScore === 'number' && entry.anime.averageScore > 0
+                      ? entry.anime.averageScore.toFixed(1)
+                      : '8.2',
+                  description: `${epLabel} — TRAnimeİzle yeni eklenen bölüm.`,
+                  mediaType: 'series',
+                  providerId: 'tranimeizle',
+                  providerName: 'TRAnimeİzle',
+                  addedDate: new Date(Date.now() - idx * 120_000).toISOString(),
+                  externalUrl: epUrl,
+                  recommended: false,
+                  episodes: [{title: epLabel, url: epUrl, season: 1, episode: epNum}],
+                  alternateMatches: [],
+                  genres,
+                };
+                latestEps.push(item);
+                dynamicItemCache.set(item.url, {
+                  item,
+                  meta: {genres, countries: ['Japonya'], durationMinutes: 24},
+                });
+              }
+              if (latestEps.length >= 8) break;
+            }
+          }
+          if (latestEps.length > 0) {
+            providerHealthMap.set('tranimeizle', {
+              id: 'tranimeizle',
+              name: 'TRAnimeİzle',
+              ok: true,
+              latencyMs: Date.now() - t0,
+              lastError: null,
+            });
+            return latestEps;
+          }
+        }
+      } catch {
+        // fall through to /api/anime?sort=newest
+      }
+    }
+
+    const sortParam = mode === 'recommended' ? 'score' : mode === 'latest' ? 'newest' : 'popularity';
+    const resp = await serverFetch(`${TRANIME_ORIGIN}/api/anime?sort=${sortParam}&page=${safePage}&limit=36`, {
+      headers: baseHeaders,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!resp.ok) throw new Error(`TRAnimeİzle HTTP ${resp.status}`);
+    const json = (await resp.json()) as {items?: TrAnimeApiItem[]};
+    const baseTimeMs = Date.now() - (safePage - 1) * 36 * 180_000;
+    const items = (json.items ?? [])
+      .map((row, idx) => trAnimeApiToMediaItem(row, idx, baseTimeMs, mode === 'recommended'))
+      .filter((x): x is MediaItem => x !== null);
+    providerHealthMap.set('tranimeizle', {
+      id: 'tranimeizle',
+      name: 'TRAnimeİzle',
+      ok: true,
+      latencyMs: Date.now() - t0,
+      lastError: null,
+    });
+    return items;
+  } catch (err) {
+    providerHealthMap.set('tranimeizle', {
+      id: 'tranimeizle',
+      name: 'TRAnimeİzle',
+      ok: false,
+      latencyMs: Date.now() - t0,
+      lastError: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
+}
+
+async function getTrAnimeIzleDetails(item: MediaItem): Promise<MediaItem> {
+  const baseHeaders: Record<string, string> = {
+    'User-Agent': DEFAULT_UA,
+    Accept: 'application/json, text/html;q=0.9',
+    Referer: `${TRANIME_ORIGIN}/`,
+  };
+  let animeSlug = '';
+  const animeM = /\/anime\/([^/?#]+)/i.exec(item.url);
+  if (animeM) {
+    animeSlug = animeM[1];
+  } else {
+    // Episode page from latest feed: resolve parent anime slug from page HTML
+    try {
+      const epResp = await serverFetch(item.url, {headers: baseHeaders, signal: AbortSignal.timeout(6500)});
+      if (epResp.ok) {
+        const html = await epResp.text();
+        const linkM = /href="\/anime\/([^"?#]+)"/i.exec(html);
+        if (linkM) animeSlug = linkM[1];
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!animeSlug) return item;
+
+  try {
+    const [detResp, epsResp] = await Promise.all([
+      serverFetch(`${TRANIME_ORIGIN}/api/anime/${encodeURIComponent(animeSlug)}`, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(6500),
+      }),
+      serverFetch(`${TRANIME_ORIGIN}/api/anime/${encodeURIComponent(animeSlug)}/episodes?limit=200`, {
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(6500),
+      }),
+    ]);
+    let description = item.description;
+    let genres = item.genres ?? ['Anime', 'Animasyon'];
+    let poster = item.poster;
+    if (detResp.ok) {
+      const det = (await detResp.json()) as TrAnimeApiItem;
+      if (det.synopsis) {
+        description = decodeHtmlEntities(det.synopsis.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()).slice(0, 500);
+      }
+      if (det.genres && det.genres.length > 0) {
+        genres = Array.from(new Set(['Anime', ...det.genres.map(g => normalizeAnizmGenre(g.name || '')).filter(Boolean)])).slice(0, 6);
+      }
+      if (!poster && det.posterUrl) poster = det.posterUrl;
+    }
+    const episodes: EpisodeItem[] = [];
+    if (epsResp.ok) {
+      const epsJson = (await epsResp.json()) as {items?: TrAnimeEpisodeRow[]};
+      for (const row of epsJson.items ?? []) {
+        if (!row.slug) continue;
+        const num = Number(row.number) || episodes.length + 1;
+        const epTitle = row.naming?.titleTr || row.naming?.titleEn || `${num}. Bölüm`;
+        episodes.push({
+          title: epTitle,
+          url: `${TRANIME_ORIGIN}/${row.slug.replace(/^\/+/, '')}`,
+          season: 1,
+          episode: num,
+        });
+      }
+    }
+    for (const ep of item.episodes) {
+      if (!episodes.some(e => e.url === ep.url)) episodes.push(ep);
+    }
+    episodes.sort((a, b) => a.episode - b.episode);
+    const enriched: MediaItem = {
+      ...item,
+      poster,
+      genres,
+      description,
+      episodes: episodes.length > 0 ? episodes : item.episodes,
+    };
+    dynamicItemCache.set(item.url, {
+      item: enriched,
+      meta: {genres, countries: ['Japonya'], durationMinutes: item.mediaType === 'movie' ? 105 : 24},
+    });
+    return enriched;
+  } catch {
+    return item;
+  }
+}
+
+async function extractTrAnimeIzleStream(episodeUrl: string): Promise<StreamVariant[]> {
+  try {
+    const epResp = await serverFetch(episodeUrl, {
+      headers: {
+        'User-Agent': DEFAULT_UA,
+        Accept: 'text/html,application/xhtml+xml',
+        Referer: `${TRANIME_ORIGIN}/`,
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!epResp.ok) return [];
+    const html = await epResp.text();
+    const data = parseNuxtData(html);
+    const watch = (data?.['episode-watch'] ?? null) as {
+      videos?: Array<{id?: string; fansubName?: string; providerName?: string; hls?: boolean}>;
+    } | null;
+    const videos = (watch?.videos ?? []).filter(v => Boolean(v.id));
+    if (videos.length === 0) return [];
+
+    // Prioritize direct HLS AitrVip sources first
+    const sorted = [...videos].sort((a, b) => Number(Boolean(b.hls)) - Number(Boolean(a.hls)));
+    const picked = sorted.slice(0, 5);
+    const variants: StreamVariant[] = [];
+    const seen = new Set<string>();
+
+    await Promise.all(
+      picked.map(async v => {
+        if (!v.id) return;
+        try {
+          const wr = await serverFetch(`${TRANIME_ORIGIN}/api/watch/${encodeURIComponent(v.id)}`, {
+            headers: {
+              'User-Agent': DEFAULT_UA,
+              Accept: '*/*',
+              Referer: episodeUrl,
+            },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!wr.ok) return;
+          const rawCookies = wr.headers.getSetCookie ? wr.headers.getSetCookie() : [];
+          const widCookie = rawCookies.map(c => c.split(';')[0]).filter(Boolean).join('; ');
+          const targetRaw = (await wr.text()).trim().replace(/^"|"$/g, '');
+          if (!targetRaw) return;
+          const targetUrl = targetRaw.startsWith('http')
+            ? targetRaw
+            : `${TRANIME_ORIGIN}${targetRaw.startsWith('/') ? '' : '/'}${targetRaw}`;
+          if (!isSafePublicHttpUrl(targetUrl)) return;
+
+          const label = `[TRAnimeİzle] ${v.fansubName || 'Fansub'} · ${v.providerName || 'Sunucu'}`;
+          if (v.hls || targetUrl.includes('/w/')) {
+            const proxyUrl = encodeHlsProxyUrl(targetUrl, episodeUrl, widCookie || undefined);
+            if (!seen.has(proxyUrl)) {
+              seen.add(proxyUrl);
+              variants.push({
+                label,
+                streamUrl: proxyUrl,
+                referer: episodeUrl,
+                quality: '1080p',
+                isHls: true,
+                subtitles: [],
+              });
+            }
+          } else {
+            const resolved = await resolveEmbedUrl(targetUrl, episodeUrl, label, '1080p');
+            for (const rv of resolved) {
+              if (!seen.has(rv.streamUrl)) {
+                seen.add(rv.streamUrl);
+                variants.push(rv);
+              }
+            }
+          }
+        } catch {
+          // ignore individual video source error
+        }
+      }),
+    );
+
+    return variants;
+  } catch {
+    return [];
+  }
+}
+
 // Cached feeds
 let cachedPopular: {at: number; items: MediaItem[]} | null = null;
 const cachedLatestByProvider = new Map<string, {at: number; items: MediaItem[]}>();
@@ -2714,14 +3684,15 @@ export async function getPopularCatalog(forceRefresh = false): Promise<MediaItem
     return cachedPopular.items;
   }
   const seedItems = SEEDS.map(s => s.item);
-  const [hdfcMovies, dizillaSeries, anizmPopular] = await Promise.all([
+  const [hdfcMovies, dizillaSeries, anizmPopular, trAnimePopular] = await Promise.all([
     fetchHdFilmCehennemi('popular', '', 1).catch(() => [] as MediaItem[]),
     fetchTvMazeSeries('dizilla', 'popular', '', 1).catch(() => [] as MediaItem[]),
     fetchAnizm('popular', '', 1).catch(() => buildAnizmFallbackItems()),
+    fetchTrAnimeIzle('popular', '', 1).catch(() => [] as MediaItem[]),
   ]);
   const seen = new Set<string>();
   const combined: MediaItem[] = [];
-  for (const item of [...hdfcMovies, ...dizillaSeries, ...anizmPopular, ...seedItems]) {
+  for (const item of [...hdfcMovies, ...dizillaSeries, ...anizmPopular, ...trAnimePopular, ...seedItems]) {
     if (seen.has(item.url)) continue;
     seen.add(item.url);
     combined.push(item);
@@ -2816,6 +3787,8 @@ export async function getLatestCatalog(providerId = 'all', forceRefresh = false)
     items = await fetchTvMazeSeries('dizilla', 'latest');
   } else if (key === 'anizm') {
     items = await fetchAnizm('latest');
+  } else if (key === 'tranimeizle') {
+    items = await fetchTrAnimeIzle('latest');
   } else if (key === 'archive') {
     const t0 = Date.now();
     try {
@@ -2859,19 +3832,20 @@ export async function getLatestCatalog(providerId = 'all', forceRefresh = false)
   } else if (key === 'youtube') {
     items = SEEDS.filter(s => s.item.providerId === 'youtube').map(s => s.item);
   } else {
-    const [hdfcLatest, dizillaLatest, anizmLatest, archiveLatest, docLatest] = await Promise.all([
+    const [hdfcLatest, dizillaLatest, anizmLatest, trAnimeLatest, archiveLatest, docLatest] = await Promise.all([
       getLatestCatalog('hdfilmcehennemi', forceRefresh).catch(() => []),
       getLatestCatalog('dizilla', forceRefresh).catch(() => []),
       getLatestCatalog('anizm', forceRefresh).catch(() => []),
+      getLatestCatalog('tranimeizle', forceRefresh).catch(() => []),
       getLatestCatalog('archive', forceRefresh).catch(() => []),
       getLatestCatalog('belgesel', forceRefresh).catch(() => []),
     ]);
     const blenderLatest = SEEDS.filter(s => s.item.providerId === 'blender' || s.item.providerId === 'youtube').map(s => s.item);
     const merged: MediaItem[] = [];
     const seen = new Set<string>();
-    const maxLen = Math.max(hdfcLatest.length, dizillaLatest.length, anizmLatest.length, archiveLatest.length, docLatest.length, blenderLatest.length);
+    const maxLen = Math.max(hdfcLatest.length, dizillaLatest.length, anizmLatest.length, trAnimeLatest.length, archiveLatest.length, docLatest.length, blenderLatest.length);
     for (let i = 0; i < maxLen; i += 1) {
-      for (const bucket of [hdfcLatest, dizillaLatest, anizmLatest, archiveLatest, docLatest, blenderLatest]) {
+      for (const bucket of [hdfcLatest, dizillaLatest, anizmLatest, trAnimeLatest, archiveLatest, docLatest, blenderLatest]) {
         const candidate = bucket[i];
         if (candidate && !seen.has(candidate.url)) {
           seen.add(candidate.url);
@@ -2900,16 +3874,19 @@ export async function getRecommendedCatalog(providerId = 'all', forceRefresh = f
     items = await fetchTvMazeSeries('dizilla', 'recommended');
   } else if (key === 'anizm') {
     items = await fetchAnizm('recommended');
+  } else if (key === 'tranimeizle') {
+    items = await fetchTrAnimeIzle('recommended');
   } else if (key === 'all') {
-    const [hdfcRec, dizillaRec, anizmRec] = await Promise.all([
+    const [hdfcRec, dizillaRec, anizmRec, trAnimeRec] = await Promise.all([
       fetchHdFilmCehennemi('recommended').catch(() => [] as MediaItem[]),
       fetchTvMazeSeries('dizilla', 'recommended').catch(() => [] as MediaItem[]),
       fetchAnizm('recommended').catch(() => [] as MediaItem[]),
+      fetchTrAnimeIzle('recommended').catch(() => [] as MediaItem[]),
     ]);
     const extraSeeds = SEEDS.filter(s => s.item.recommended && Number(s.item.rating ?? 0) >= 7.8).map(s => s.item);
     const merged: MediaItem[] = [];
     const seen = new Set<string>();
-    for (const item of [...hdfcRec, ...dizillaRec, ...anizmRec, ...extraSeeds]) {
+    for (const item of [...hdfcRec, ...dizillaRec, ...anizmRec, ...trAnimeRec, ...extraSeeds]) {
       if (seen.has(item.url)) continue;
       seen.add(item.url);
       merged.push(item);
@@ -2937,8 +3914,30 @@ export async function getPagedCatalog(params: {
   const mode = params.mode || 'popular';
   const page = Math.max(2, Number(params.page) || 2);
 
-  if (provider === 'anizm' || (provider === 'all' && section === 'anime')) {
+  if (provider === 'tranimeizle') {
+    return fetchTrAnimeIzle(mode, '', page);
+  }
+  if (provider === 'anizm') {
     return fetchAnizm(mode, '', page);
+  }
+  if (provider === 'all' && section === 'anime') {
+    const [anizmPage, trAnimePage] = await Promise.all([
+      fetchAnizm(mode, '', page).catch(() => [] as MediaItem[]),
+      fetchTrAnimeIzle(mode, '', page).catch(() => [] as MediaItem[]),
+    ]);
+    const out: MediaItem[] = [];
+    const seen = new Set<string>();
+    const max = Math.max(anizmPage.length, trAnimePage.length);
+    for (let i = 0; i < max; i += 1) {
+      for (const bucket of [anizmPage, trAnimePage]) {
+        const it = bucket[i];
+        if (it && !seen.has(it.url)) {
+          seen.add(it.url);
+          out.push(it);
+        }
+      }
+    }
+    return out;
   }
   if (provider === 'dizilla' || (provider === 'all' && section === 'series')) {
     return fetchTvMazeSeries('dizilla', mode, '', page);
@@ -2995,10 +3994,11 @@ export async function searchCatalog(query: string): Promise<MediaItem[]> {
   }).map(s => s.item);
 
   const t0 = Date.now();
-  const [hdfcItems, dizillaItems, anizmItems, archiveItems] = await Promise.all([
+  const [hdfcItems, dizillaItems, anizmItems, trAnimeItems, archiveItems] = await Promise.all([
     fetchHdFilmCehennemi('search', query).catch(() => [] as MediaItem[]),
     fetchTvMazeSeries('dizilla', 'search', query).catch(() => [] as MediaItem[]),
     fetchAnizm('search', query).catch(() => [] as MediaItem[]),
+    fetchTrAnimeIzle('search', query).catch(() => [] as MediaItem[]),
     fetchArchiveDocs(
       `(${query}) AND mediatype:(movies) AND (collection:feature_films OR collection:animationandcartoons OR collection:classic_tv)`,
       'downloads desc',
@@ -3029,7 +4029,7 @@ export async function searchCatalog(query: string): Promise<MediaItem[]> {
   const seen = new Set(localMatches.map(m => m.url));
   const combined = [...hdfcItems, ...dizillaItems, ...localMatches];
   for (const item of combined) seen.add(item.url);
-  for (const list of [anizmItems, archiveItems]) {
+  for (const list of [anizmItems, trAnimeItems, archiveItems]) {
     for (const item of list) {
       if (seen.has(item.url)) continue;
       seen.add(item.url);
@@ -3087,14 +4087,16 @@ function normalizeEmbedUrl(rawSrc: string, origin: string): string {
 async function probePlayableStream(
   rawStreamUrl: string,
   referer: string,
+  opts?: {cookie?: string; userAgent?: string},
 ): Promise<{ok: boolean; playlistBody?: string}> {
   try {
     const headers: Record<string, string> = {
-      'User-Agent': DEFAULT_UA,
+      'User-Agent': opts?.userAgent || DEFAULT_UA,
       Accept: '*/*',
       Referer: referer,
       Origin: new URL(referer).origin,
     };
+    if (opts?.cookie) headers.Cookie = opts.cookie;
     const isHls = /\.m3u8(?:$|\?)/i.test(rawStreamUrl);
     const resp = await serverFetch(rawStreamUrl, {
       method: isHls ? 'GET' : 'HEAD',
@@ -3117,6 +4119,7 @@ async function resolveEmbedUrl(
   pageReferer: string,
   sourceLabel: string,
   defaultQuality: string,
+  opts?: {cookie?: string; userAgent?: string; depth?: number},
 ): Promise<StreamVariant[]> {
   if (!isSafePublicHttpUrl(embedUrl)) return [];
   let embedOrigin = '';
@@ -3125,14 +4128,22 @@ async function resolveEmbedUrl(
   } catch {
     return [];
   }
+  const sameSiteCookie =
+    opts?.cookie && (embedOrigin.includes('hdfilmcehennemi.nl') || pageReferer.startsWith(embedOrigin))
+      ? opts.cookie
+      : undefined;
+  const ua = opts?.userAgent || DEFAULT_UA;
   try {
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': ua,
+      Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
+      Referer: pageReferer,
+    };
+    if (sameSiteCookie) reqHeaders.Cookie = sameSiteCookie;
+
     const resp = await serverFetch(embedUrl, {
-      headers: {
-        'User-Agent': DEFAULT_UA,
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
-        Referer: pageReferer,
-      },
+      headers: reqHeaders,
       signal: AbortSignal.timeout(5500),
     });
     if (!resp.ok) return [];
@@ -3144,7 +4155,21 @@ async function resolveEmbedUrl(
       }
     })();
     const html = await resp.text();
-    const unpacked = unpackDeanEdwards(html);
+    let unpacked = unpackDeanEdwards(html);
+
+    // Decode simple atob("...") strings containing stream URLs (used by some rapidrame / rplayer embeds)
+    const atobRe = /atob\(\s*["']([A-Za-z0-9+/=]{16,800})["']\s*\)/g;
+    let am: RegExpExecArray | null;
+    while ((am = atobRe.exec(unpacked)) !== null) {
+      try {
+        const decoded = decodeBase64Utf8(am[1]);
+        if (/https?:\/\/|\.m3u8|\.mp4/i.test(decoded)) {
+          unpacked += `\n"${decoded}"`;
+        }
+      } catch {
+        // ignore invalid base64
+      }
+    }
 
     const subtitles: SubtitleTrack[] = [];
     const seenSub = new Set<string>();
@@ -3211,15 +4236,31 @@ async function resolveEmbedUrl(
       queueCand(clean, sourceLabel, defaultQuality || '1080p');
     }
 
+    // 4. One-level nested iframe wrapper (e.g. hdfilmcehennemi.nl /rplayer/ -> real embed)
+    if (candidates.length === 0 && (opts?.depth ?? 0) < 1) {
+      const nestedSrc = /<iframe[^>]+(?:data-src|src)=["']([^"']+)["']/i.exec(unpacked)?.[1];
+      if (nestedSrc) {
+        const nestedAbs = normalizeEmbedUrl(nestedSrc, finalOrigin);
+        if (nestedAbs && nestedAbs !== embedUrl && !/youtube\.com\/embed/i.test(nestedAbs)) {
+          return resolveEmbedUrl(nestedAbs, embedUrl, sourceLabel, defaultQuality, {
+            cookie: opts?.cookie,
+            userAgent: ua,
+            depth: (opts?.depth ?? 0) + 1,
+          });
+        }
+      }
+    }
+
     const ref = `${finalOrigin}/`;
     const variants: StreamVariant[] = [];
     for (const c of candidates) {
-      const probe = await probePlayableStream(c.rawUrl, ref);
+      const streamCk = c.rawUrl.includes('hdfilmcehennemi.nl') ? opts?.cookie : undefined;
+      const probe = await probePlayableStream(c.rawUrl, ref, {cookie: streamCk, userAgent: ua});
       if (!probe.ok) continue;
       const isHls = /\.m3u8/i.test(c.rawUrl);
       variants.push({
         label: c.label,
-        streamUrl: encodeHlsProxyUrl(c.rawUrl, ref),
+        streamUrl: encodeHlsProxyUrl(c.rawUrl, ref, streamCk),
         referer: ref,
         quality: c.quality,
         isHls,
@@ -3242,7 +4283,7 @@ async function resolveEmbedUrl(
             seenCand.add(absSub);
             variants.push({
               label: `${c.label} (${q})`,
-              streamUrl: encodeHlsProxyUrl(absSub, ref),
+              streamUrl: encodeHlsProxyUrl(absSub, ref, streamCk),
               referer: ref,
               quality: q,
               isHls: true,
@@ -3270,14 +4311,16 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
     return [];
   }
 
+  const isNlOrigin = pageOrigin.includes('hdfilmcehennemi.nl');
+  const cfg = providerCookies.get('hdfilmcehennemi');
+  const effectiveUa = isNlOrigin && cfg?.userAgent ? cfg.userAgent : DEFAULT_UA;
   const headers: Record<string, string> = {
-    'User-Agent': DEFAULT_UA,
+    'User-Agent': effectiveUa,
     Accept: 'text/html,application/xhtml+xml',
     'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8',
     Referer: `${pageOrigin}/`,
   };
-  const cfg = providerCookies.get('hdfilmcehennemi');
-  if (cfg?.cookie && pageOrigin.includes('.nl')) headers.Cookie = cfg.cookie;
+  if (cfg?.cookie && isNlOrigin) headers.Cookie = cfg.cookie;
 
   let html = '';
   try {
@@ -3322,7 +4365,7 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
           if (!entry?.link || !entry?.template) continue;
           let tplHtml = '';
           try {
-            tplHtml = Buffer.from(entry.template, 'base64').toString('utf8');
+            tplHtml = decodeBase64Utf8(entry.template);
           } catch {
             continue;
           }
@@ -3342,7 +4385,7 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
     }
   }
 
-  // Method B: <nav class="video-alternatives"> / data-video="<id>" -> /video/<id>/
+  // Method B: <nav class="video-alternatives"> / data-video="<id>" -> /video/<id>/ (hdfilmcehennemi.nl)
   const altNavMatch = /<nav[^>]*class="[^"]*video-alternatives[^"]*"[\s\S]{0,6000}?<\/nav>/i.exec(html);
   const altScope = altNavMatch?.[0] ?? '';
   const dataVideoIds = new Set<string>();
@@ -3364,7 +4407,21 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
             signal: AbortSignal.timeout(4500),
           });
           if (!vResp.ok) return;
-          const vHtml = await vResp.text();
+          const vText = await vResp.text();
+          // Response may be raw HTML or JSON {"data":{"html":"<iframe...>"}}
+          let vHtml = vText;
+          if (vText.trim().startsWith('{')) {
+            try {
+              const vJson = JSON.parse(vText) as {data?: {html?: string; url?: string}; html?: string; url?: string};
+              vHtml = vJson.data?.html || vJson.html || '';
+              const directUrl = vJson.data?.url || vJson.url;
+              if (directUrl) {
+                queueEmbed(directUrl, `[HDFilmCehennemi.nl] Alternatif ${idx + 1}`, '1080p');
+              }
+            } catch {
+              // treat as HTML
+            }
+          }
           const iframeSrc = /<iframe[^>]+(?:data-src|src)=["']([^"']+)["']/i.exec(vHtml)?.[1];
           if (iframeSrc) {
             queueEmbed(iframeSrc, `[HDFilmCehennemi.nl] Alternatif ${idx + 1}`, '1080p');
@@ -3376,17 +4433,27 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
     );
   }
 
-  // Also grab any direct non-YouTube iframe in the player container
+  // Also grab any direct non-YouTube iframe or data-frame in the player container
   const directIframeRe = /<iframe[^>]+(?:data-src|src)=["']([^"']+)["']/gi;
   let di: RegExpExecArray | null;
   while ((di = directIframeRe.exec(html)) !== null && embedJobs.length < 10) {
     queueEmbed(di[1], '[HDFilmCehennemi.nl] Gömülü Oynatıcı', '1080p');
   }
+  const dataFrameRe = /data-frame=["']([^"']+)["']/gi;
+  let df: RegExpExecArray | null;
+  while ((df = dataFrameRe.exec(html)) !== null && embedJobs.length < 10) {
+    queueEmbed(df[1], '[HDFilmCehennemi.nl] Oynatıcı', '1080p');
+  }
 
   if (embedJobs.length === 0) return [];
 
   const resolvedLists = await Promise.all(
-    embedJobs.slice(0, 8).map(job => resolveEmbedUrl(job.embedUrl, pageUrl, job.label, job.quality)),
+    embedJobs.slice(0, 8).map(job =>
+      resolveEmbedUrl(job.embedUrl, pageUrl, job.label, job.quality, {
+        cookie: isNlOrigin ? cfg?.cookie : undefined,
+        userAgent: effectiveUa,
+      }),
+    ),
   );
   const out: StreamVariant[] = [];
   const seenOut = new Set<string>();
@@ -3400,9 +4467,161 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
   return out;
 }
 
+function formatSeyirLinkLabel(row: SeyirTurkLinkRow, idx: number): string {
+  const lnk = (row.Link ?? '').toLowerCase();
+  const isNl =
+    lnk.includes('hdfilmcehennemisyrtrk') ||
+    lnk.includes('hdfilmcehennemi.nl') ||
+    (row.MainProvider ?? '').toLowerCase().includes('hfilmcehennemi-2');
+  const prov = isNl ? 'HDFilmCehennemi.nl' : (row.Provider || row.MainProvider || `Sunucu ${idx + 1}`).trim();
+  const t = Number.parseInt(String(row.isTurkish ?? ''), 10);
+  const lang =
+    t === 1 ? 'Türkçe Dublaj' : t === 0 ? 'Türkçe Altyazı' : t === 2 ? 'Dublaj & Altyazı' : t === 3 ? 'Almanca' : '';
+  return lang ? `[${prov}] ${lang}` : `[${prov}]`;
+}
+
+async function resolveSeyirLinkRow(row: SeyirTurkLinkRow, idx: number): Promise<StreamVariant[]> {
+  const raw = (row.Link ?? '').trim();
+  if (!raw || !/^https?:\/\//i.test(raw)) return [];
+  const label = formatSeyirLinkLabel(row, idx);
+  const low = raw.toLowerCase();
+
+  // 1. hdfilmcehennemi.nl (hdfilmcehennemisyrtrk) / filmmakinesi via authenticated seyirTURK fm.php (or direct .nl cookie)
+  if (low.includes('hdfilmcehennemisyrtrk') || low.includes('hdfilmcehennemi.nl') || low.includes('filmmakinesi')) {
+    const cleanNlUrl = raw.split('?l=')[0].replace(/hdfilmcehennemisyrtrk/gi, 'hdfilmcehennemi').trim();
+    if (providerCookies.get('hdfilmcehennemi')?.cookie && cleanNlUrl.includes('hdfilmcehennemi.nl')) {
+      const directNl = await extractHdFilmLiveSources(cleanNlUrl).catch(() => []);
+      if (directNl.length > 0) return directNl;
+    }
+    const fm = await resolveSeyirTurkFmProxy(raw);
+    if (fm?.hlsUrl && isSafePublicHttpUrl(fm.hlsUrl)) {
+      const subtitles: SubtitleTrack[] = fm.subtitles.map((subUrl, sIdx) => ({
+        file: `/api/ozgur/proxy?url=${encodeURIComponent(subUrl)}&ref=${encodeURIComponent(fm.referer)}&sub=1`,
+        label: sIdx === 0 ? 'Türkçe Altyazı' : `Altyazı ${sIdx + 1}`,
+        language: 'tr',
+        default: sIdx === 0,
+      }));
+      return [
+        {
+          label,
+          streamUrl: encodeHlsProxyUrl(fm.hlsUrl, fm.referer),
+          referer: fm.referer,
+          quality: '1080p',
+          isHls: !/\.mp4(?:$|\?)/i.test(fm.hlsUrl),
+          subtitles,
+        },
+      ];
+    }
+  }
+
+  // 2. Direct stream URL (optional #Referer=... suffix)
+  const [urlPart, fragPart] = raw.split('#');
+  const cleanUrl = urlPart.split('?l=')[0];
+  const refMatch = /Referer=([^&]+)/i.exec(fragPart ?? '');
+  const ref = refMatch ? decodeURIComponent(refMatch[1]) : '';
+  if (/\.(?:m3u8|mp4)(?:$|\?)/i.test(cleanUrl) && isSafePublicHttpUrl(cleanUrl)) {
+    const isHls = /\.m3u8(?:$|\?)/i.test(cleanUrl);
+    return [
+      {
+        label,
+        streamUrl: isHls || ref ? encodeHlsProxyUrl(cleanUrl, ref) : cleanUrl,
+        referer: ref,
+        quality: '1080p',
+        isHls,
+        subtitles: [],
+      },
+    ];
+  }
+
+  // 3. hdfilmcehennemi2.biz page URL
+  if (/^https?:\/\/(?:www\.)?hdfilmcehennemi2\.biz\//i.test(cleanUrl)) {
+    return extractHdFilmLiveSources(cleanUrl);
+  }
+
+  // 4. Generic embed URL (vidmoly, vidload, closeload, rapidrame, etc.)
+  if (isSafePublicHttpUrl(cleanUrl) && !/youtube\.com|youtu\.be/i.test(cleanUrl)) {
+    return resolveEmbedUrl(cleanUrl, ref || `${new URL(cleanUrl).origin}/`, label, '1080p');
+  }
+
+  return [];
+}
+
+async function extractSeyirTurkSources(params: {
+  id: string;
+  isTv?: boolean;
+  season?: number;
+  episode?: number;
+  eId?: string;
+}): Promise<StreamVariant[]> {
+  const rows = await fetchSeyirTurkStreamLinks(params);
+  if (rows.length === 0) return [];
+
+  const isHdfcNlRow = (r: SeyirTurkLinkRow) => {
+    const mp = (r.MainProvider ?? '').toLowerCase();
+    const lnk = (r.Link ?? '').toLowerCase();
+    return mp.includes('hfilmcehennemi-2') || lnk.includes('hdfilmcehennemisyrtrk') || lnk.includes('hdfilmcehennemi.nl');
+  };
+
+  // 1. Resolve genuine hdfilmcehennemi.nl (hdfilmcehennemisyrtrk / hfilmcehennemi-2) links FIRST
+  const nlRows = rows.filter(isHdfcNlRow).slice(0, 4);
+  const out: StreamVariant[] = [];
+  const seen = new Set<string>();
+  const pushAll = (lists: StreamVariant[][]) => {
+    for (const list of lists) {
+      for (const v of list) {
+        if (!v.streamUrl || seen.has(v.streamUrl)) continue;
+        seen.add(v.streamUrl);
+        out.push(v);
+      }
+    }
+  };
+
+  if (nlRows.length > 0) {
+    const nlLists = await Promise.all(nlRows.map((row, idx) => resolveSeyirLinkRow(row, idx).catch(() => [])));
+    pushAll(nlLists);
+    if (out.length > 0) return out;
+  }
+
+  // 2. Fallback to remaining providers returned by streams.php only if .nl returned nothing
+  const fallbackRows = rows.filter(r => !isHdfcNlRow(r)).slice(0, 4);
+  const fbLists = await Promise.all(fallbackRows.map((row, idx) => resolveSeyirLinkRow(row, idx).catch(() => [])));
+  pushAll(fbLists);
+  return out;
+}
+
 export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | null> {
   const seed = seedByUrl.get(item.url);
   if (seed) return seed.item;
+
+  const seyirSeriesMatch = /^ozgur:\/\/seyirturk\/series\/(\d+)/.exec(item.url);
+  if (seyirSeriesMatch) {
+    const seriesId = seyirSeriesMatch[1];
+    const epRows = await fetchSeyirTurkEpisodes(seriesId);
+    if (epRows.length > 0) {
+      const episodes: EpisodeItem[] = epRows.map((ep, idx) => {
+        const season = Number.parseInt(String(ep.Season ?? '1'), 10) || 1;
+        const episode = Number.parseInt(String(ep.Episode ?? String(idx + 1)), 10) || idx + 1;
+        const eId = String(ep.E_ID ?? idx);
+        const epName = decodeHtmlEntities(String(ep.Name ?? '')).trim();
+        return {
+          title: epName ? `${season}. Sezon ${episode}. Bölüm — ${epName}` : `${season}. Sezon ${episode}. Bölüm`,
+          url: `ozgur://seyirturk/ep/${seriesId}/${encodeURIComponent(eId)}/${season}/${episode}`,
+          season,
+          episode,
+        };
+      });
+      episodes.sort((a, b) => a.season - b.season || a.episode - b.episode);
+      const enriched: MediaItem = {...item, episodes};
+      const prev = dynamicItemCache.get(item.url);
+      dynamicItemCache.set(item.url, {
+        item: enriched,
+        meta: prev?.meta ?? {genres: item.genres ?? ['Dram'], countries: ['Uluslararası']},
+        streams: prev?.streams,
+      });
+      return enriched;
+    }
+    return item;
+  }
 
   if (/^https?:\/\/(?:www\.)?hdfilmcehennemi(?:2\.biz|\.nl)\//i.test(item.url) && isSafePublicHttpUrl(item.url)) {
     const res = await fetchHdf2Html(item.url, 6000);
@@ -3430,6 +4649,10 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
     }
   }
 
+  if (/^https?:\/\/(?:www\.)?tranimeizle\.[a-z.]+\//i.test(item.url) && isSafePublicHttpUrl(item.url)) {
+    return getTrAnimeIzleDetails(item);
+  }
+
   if (/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(item.url) && isSafePublicHttpUrl(item.url)) {
     let targetSeriesUrl = item.url;
     const html = await fetchAnizmComTrHtml(item.url, 6000);
@@ -3441,7 +4664,7 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
         const crumbLinks = [...crumbSlice.matchAll(/<a[^>]+href="([^"]+)"/gi)]
           .map(m => m[1])
           .filter(u => /^https:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\//i.test(u));
-        const parentHref = crumbLinks.find(u => u !== ANIZM_ORIGIN && u !== `${ANIZM_ORIGIN}/`);
+        const parentHref = crumbLinks.find(u => !/^https?:\/\/(?:www\.)?anizm\.(?:net|com\.tr)\/?$/i.test(u));
         if (parentHref && isSafePublicHttpUrl(parentHref)) {
           targetSeriesUrl = parentHref;
         }
@@ -3568,6 +4791,22 @@ export async function extractMovieStream(item: MediaItem): Promise<StreamResult 
     };
   }
 
+  const seyirMovieMatch = /^ozgur:\/\/seyirturk\/movie\/(\d+)/.exec(item.url);
+  if (seyirMovieMatch) {
+    const sources = await extractSeyirTurkSources({id: seyirMovieMatch[1], isTv: false});
+    if (sources.length > 0) {
+      const first = sources[0];
+      return {
+        streamUrl: first.streamUrl,
+        referer: first.referer,
+        quality: first.quality,
+        isHls: first.isHls,
+        subtitles: first.subtitles,
+        sources,
+      };
+    }
+  }
+
   if (/^https?:\/\/(?:www\.)?hdfilmcehennemi(?:2\.biz|\.nl)\//i.test(item.url)) {
     const liveSources = await extractHdFilmLiveSources(item.url);
     if (liveSources.length > 0) {
@@ -3580,6 +4819,66 @@ export async function extractMovieStream(item: MediaItem): Promise<StreamResult 
         subtitles: first.subtitles,
         sources: liveSources,
       };
+    }
+    if (/hdfilmcehennemi\.nl\//i.test(item.url)) {
+      const fm = await resolveSeyirTurkFmProxy(item.url);
+      if (fm?.hlsUrl && isSafePublicHttpUrl(fm.hlsUrl)) {
+        const subtitles: SubtitleTrack[] = fm.subtitles.map((subUrl, sIdx) => ({
+          file: `/api/ozgur/proxy?url=${encodeURIComponent(subUrl)}&ref=${encodeURIComponent(fm.referer)}&sub=1`,
+          label: sIdx === 0 ? 'Türkçe Altyazı' : `Altyazı ${sIdx + 1}`,
+          language: 'tr',
+          default: sIdx === 0,
+        }));
+        const v: StreamVariant = {
+          label: '[HDFilmCehennemi.nl] Hdfilmcehennemi-2',
+          streamUrl: encodeHlsProxyUrl(fm.hlsUrl, fm.referer),
+          referer: fm.referer,
+          quality: '1080p',
+          isHls: !/\.mp4(?:$|\?)/i.test(fm.hlsUrl),
+          subtitles,
+        };
+        return {
+          streamUrl: v.streamUrl,
+          referer: v.referer,
+          quality: v.quality,
+          isHls: v.isHls,
+          subtitles: v.subtitles,
+          sources: [v],
+        };
+      }
+    }
+  }
+
+  if (/^https?:\/\/(?:www\.)?tranimeizle\.[a-z.]+\//i.test(item.url)) {
+    if (/-bolum-izle/i.test(item.url)) {
+      const trSources = await extractTrAnimeIzleStream(item.url);
+      if (trSources.length > 0) {
+        const first = trSources[0];
+        return {
+          streamUrl: first.streamUrl,
+          referer: first.referer,
+          quality: first.quality,
+          isHls: first.isHls,
+          subtitles: first.subtitles,
+          sources: trSources,
+        };
+      }
+    }
+    const det = await getTrAnimeIzleDetails(item);
+    const firstEpUrl = det.episodes[0]?.url;
+    if (firstEpUrl) {
+      const trSources = await extractTrAnimeIzleStream(firstEpUrl);
+      if (trSources.length > 0) {
+        const first = trSources[0];
+        return {
+          streamUrl: first.streamUrl,
+          referer: first.referer,
+          quality: first.quality,
+          isHls: first.isHls,
+          subtitles: first.subtitles,
+          sources: trSources,
+        };
+      }
     }
   }
 
@@ -3689,6 +4988,27 @@ export async function extractEpisodeStream(
   episode: EpisodeItem,
 ): Promise<StreamResult | null> {
   const cleanUrl = episode.url?.split('#')[0] ?? '';
+  const seyirEpMatch = /^ozgur:\/\/seyirturk\/ep\/(\d+)\/([^/]+)\/(\d+)\/(\d+)/.exec(cleanUrl);
+  if (seyirEpMatch) {
+    const sources = await extractSeyirTurkSources({
+      id: seyirEpMatch[1],
+      isTv: true,
+      eId: decodeURIComponent(seyirEpMatch[2]),
+      season: Number.parseInt(seyirEpMatch[3], 10) || 1,
+      episode: Number.parseInt(seyirEpMatch[4], 10) || 1,
+    });
+    if (sources.length > 0) {
+      const first = sources[0];
+      return {
+        streamUrl: first.streamUrl,
+        referer: first.referer,
+        quality: first.quality,
+        isHls: first.isHls,
+        subtitles: first.subtitles,
+        sources,
+      };
+    }
+  }
   if (/^https?:\/\/(?:www\.)?hdfilmcehennemi(?:2\.biz|\.nl)\//i.test(cleanUrl)) {
     const liveSources = await extractHdFilmLiveSources(cleanUrl);
     if (liveSources.length > 0) {
@@ -3700,6 +5020,20 @@ export async function extractEpisodeStream(
         isHls: first.isHls,
         subtitles: first.subtitles,
         sources: liveSources,
+      };
+    }
+  }
+  if (/^https?:\/\/(?:www\.)?tranimeizle\.[a-z.]+\//i.test(cleanUrl)) {
+    const trSources = await extractTrAnimeIzleStream(cleanUrl);
+    if (trSources.length > 0) {
+      const first = trSources[0];
+      return {
+        streamUrl: first.streamUrl,
+        referer: first.referer,
+        quality: first.quality,
+        isHls: first.isHls,
+        subtitles: first.subtitles,
+        sources: trSources,
       };
     }
   }
@@ -3782,7 +5116,11 @@ export async function getMetaForRequests(
         rating: dyn.item.rating ? Number(dyn.item.rating) : null,
         local: false,
       };
-      if (url.startsWith(HDFC_BIZ_ORIGIN) && !dyn.meta.durationMinutes && uncachedHdf2.length < 4) {
+      if (
+        (url.startsWith(HDFC_BIZ_ORIGIN) || url.startsWith(HDFC_NL_ORIGIN)) &&
+        !dyn.meta.durationMinutes &&
+        uncachedHdf2.length < 4
+      ) {
         uncachedHdf2.push({key, url});
       } else if (url.startsWith(ANIZM_ORIGIN) && dyn.meta.genres.length <= 2 && uncachedAnizm.length < 4) {
         uncachedAnizm.push({key, url});
@@ -3806,7 +5144,14 @@ export async function getMetaForRequests(
       ...uncachedHdf2.map(async ({key, url}) => {
         const res = await fetchHdf2Html(url, 3800);
         if (!res?.html) return;
-        const parsed = parseHdf2DetailMeta(res.html, HDFC_BIZ_ORIGIN);
+        const origin = (() => {
+          try {
+            return new URL(res.finalUrl || url).origin;
+          } catch {
+            return HDFC_BIZ_ORIGIN;
+          }
+        })();
+        const parsed = parseHdf2DetailMeta(res.html, origin);
         const prev = dynamicItemCache.get(url);
         const genres = parsed.genres.length > 0 ? parsed.genres : prev?.meta?.genres ?? ['Dram'];
         if (prev) {

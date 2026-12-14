@@ -17,6 +17,7 @@ import {listItems, removeFromList, useLists} from './lists';
 import {genresOf, metaOf, useGenreGroups, useMetaVersion} from './meta';
 import {isLocal} from './local';
 import cardStyles from './card.module.css';
+import modern from './modern.module.css';
 import {useTmdbLookupVersion} from './artwork';
 import {useSettings} from './settings';
 import {useNewEpisodeSeries} from './follow';
@@ -424,8 +425,10 @@ export function Discover({robot, items, isLoading, busyUrl, onOpen, onPlay, onRe
         <VStack gap={2}>
           <HStack gap={3} vAlign="end">
             <StackItem size="fill">
-              {/* v2: akış platformlarındaki gibi raf başlığı tek başına, açıklamasız. */}
-              <Heading level={3}>{rail.title}</Heading>
+              <div className={modern.sectionTitleAccent}>
+                <span className={modern.sectionAccentBar} aria-hidden="true" />
+                <Heading level={3}>{rail.title}</Heading>
+              </div>
             </StackItem>
             {rail.onRemove && (
               <Button

@@ -368,6 +368,14 @@ export const BackdropCard = memo(function BackdropCard({
             <CardFallback title={item.title} />
           )}
           <div className={styles.shade} />
+          {!caption && (
+            <span className={styles.typePill}>{item.mediaType === 'series' ? 'Dizi' : 'Film'}</span>
+          )}
+          {item.rating && (
+            <span className={styles.ratingPill}>
+              ★ {item.rating}
+            </span>
+          )}
           <div className={styles.brand}>
             {logo ? (
               <img
