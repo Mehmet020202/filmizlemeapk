@@ -65,7 +65,7 @@ export function MobileRemotePage() {
   const sendText = async () => {
     const q = textInput.trim();
     if (!q) return;
-    await sendCommand({action: 'text', query: q});
+    await sendCommand({action: 'search', query: q});
     setTextInput('');
   };
 

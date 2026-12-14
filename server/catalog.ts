@@ -1,4 +1,15 @@
-import {isIP} from 'node:net';
+import {serverFetch} from './httpFetch.ts';
+
+function isIP(host: string): 0 | 4 | 6 {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    return ipv4.slice(1).every(n => Number(n) >= 0 && Number(n) <= 255) ? 4 : 0;
+  }
+  if (host.includes(':') && /^[0-9a-fA-F:.]+$/.test(host)) {
+    return 6;
+  }
+  return 0;
+}
 
 export type MediaType = 'movie' | 'series';
 
@@ -655,7 +666,7 @@ async function tryDirectCloudflareSite(
     };
     if (cfg?.cookie) headers.Cookie = cfg.cookie;
 
-    const resp = await fetch(`${origin}${pathUrl}`, {
+    const resp = await serverFetch(`${origin}${pathUrl}`, {
       headers,
       signal: AbortSignal.timeout(4500),
     });
@@ -736,7 +747,7 @@ async function fetchHdf2Html(pathOrUrl: string, timeoutMs = 6500): Promise<{html
   const url = pathOrUrl.startsWith('http') ? pathOrUrl : `${HDFC_BIZ_ORIGIN}${pathOrUrl}`;
   if (!isSafePublicHttpUrl(url)) return null;
   try {
-    const resp = await fetch(url, {
+    const resp = await serverFetch(url, {
       headers: {
         'User-Agent': DEFAULT_UA,
         Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
@@ -776,7 +787,7 @@ async function hdf2LoadMore(
     const sess = await ensureHdf2Session();
     if (!sess) return null;
     try {
-      const resp = await fetch(`${HDFC_BIZ_ORIGIN}${endpointPath}`, {
+      const resp = await serverFetch(`${HDFC_BIZ_ORIGIN}${endpointPath}`, {
         method: 'POST',
         headers: {
           'User-Agent': DEFAULT_UA,
@@ -1212,7 +1223,7 @@ async function fetchHdFilmBridge(
         : ITUNES_GENRE_FEEDS_BY_PAGE[safePage - 1];
 
     const responses = await Promise.all(
-      feedUrls.map(u => fetch(u, {signal: AbortSignal.timeout(6500)}).catch(() => null)),
+      feedUrls.map(u => serverFetch(u, {signal: AbortSignal.timeout(6500)}).catch(() => null)),
     );
     const latencyMs = Date.now() - t0;
     const allEntries: ItunesRssEntry[] = [];
@@ -1304,7 +1315,7 @@ async function fetchHdFilmCehennemi(
     if (mode === 'search') {
       const q = searchTerm.trim();
       if (!q) return [];
-      const resp = await fetch(`${HDFC_BIZ_ORIGIN}/api/search?q=${encodeURIComponent(q)}`, {
+      const resp = await serverFetch(`${HDFC_BIZ_ORIGIN}/api/search?q=${encodeURIComponent(q)}`, {
         headers: {
           'User-Agent': DEFAULT_UA,
           Accept: 'application/json',
@@ -1723,7 +1734,7 @@ async function fetchTvMazeSeries(
     const seenIds = new Set<number>();
 
     if (mode === 'search' && searchTerm) {
-      const resp = await fetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(searchTerm)}`, {
+      const resp = await serverFetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(searchTerm)}`, {
         signal: AbortSignal.timeout(6000),
       });
       if (resp.ok) {
@@ -1740,7 +1751,7 @@ async function fetchTvMazeSeries(
     }
 
     if (safePage === 1 && mode === 'latest' && providerId === 'dizilla') {
-      const resp = await fetch('https://api.tvmaze.com/schedule/web', {signal: AbortSignal.timeout(6500)});
+      const resp = await serverFetch('https://api.tvmaze.com/schedule/web', {signal: AbortSignal.timeout(6500)});
       if (resp.ok) {
         const eps = (await resp.json()) as TvMazeEpisodeEntry[];
         const sortedEps = [...eps].sort((a, b) => (b.airstamp ?? '').localeCompare(a.airstamp ?? ''));
@@ -1760,7 +1771,7 @@ async function fetchTvMazeSeries(
       const chunkPerTvPage = 4;
       const tvPage = baseOffset + Math.floor((safePage - 1) / chunkPerTvPage);
       const chunkIdx = (safePage - 1) % chunkPerTvPage;
-      const resp = await fetch(`https://api.tvmaze.com/shows?page=${tvPage}`, {signal: AbortSignal.timeout(7000)});
+      const resp = await serverFetch(`https://api.tvmaze.com/shows?page=${tvPage}`, {signal: AbortSignal.timeout(7000)});
       if (resp.ok) {
         const rawShows = (await resp.json()) as TvMazeShow[];
         const nonAnime = rawShows.filter(s => !(s.genres ?? []).includes('Anime') && s.image?.medium);
@@ -1866,7 +1877,7 @@ async function fetchAnizmComTrHtml(pathOrUrl: string, timeoutMs = 6500): Promise
       Referer: `${ANIZM_ORIGIN}/`,
     };
     if (cfg?.cookie) headers.Cookie = cfg.cookie;
-    const resp = await fetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
+    const resp = await serverFetch(url, {headers, signal: AbortSignal.timeout(timeoutMs)});
     if (!resp.ok) {
       if (resp.status === 403 || resp.status === 503 || resp.headers.get('cf-mitigated') === 'challenge') {
         providerCfBlockedUntil.set('anizm', Date.now() + 5 * 60_000);
@@ -2183,7 +2194,7 @@ function parseAnizmComTrDetails(html: string): ParsedDetailMeta {
 async function resolveAnizmPlayerTarget(playerUrl: string, episodeUrl: string, label: string): Promise<StreamVariant[]> {
   let targetUrl = playerUrl;
   try {
-    const pResp = await fetch(playerUrl, {
+    const pResp = await serverFetch(playerUrl, {
       redirect: 'manual',
       headers: {
         'User-Agent': DEFAULT_UA,
@@ -2215,7 +2226,7 @@ async function resolveAnizmPlayerTarget(playerUrl: string, episodeUrl: string, l
     try {
       const origin = new URL(targetUrl).origin;
       const html = await (
-        await fetch(targetUrl, {
+        await serverFetch(targetUrl, {
           headers: {'User-Agent': DEFAULT_UA, Referer: `${ANIZM_ORIGIN}/`},
           signal: AbortSignal.timeout(5500),
         })
@@ -2251,7 +2262,7 @@ async function resolveAnizmPlayerTarget(playerUrl: string, episodeUrl: string, l
     try {
       const hash = hashM[1];
       const origin = new URL(targetUrl).origin;
-      const resp = await fetch(`${origin}/player/index.php?data=${encodeURIComponent(hash)}&do=getVideo`, {
+      const resp = await serverFetch(`${origin}/player/index.php?data=${encodeURIComponent(hash)}&do=getVideo`, {
         method: 'POST',
         headers: {
           'User-Agent': DEFAULT_UA,
@@ -2311,7 +2322,7 @@ async function extractAnizmComTrStream(episodeUrl: string): Promise<StreamVarian
   await Promise.all(
     translators.map(async tr => {
       try {
-        const resp = await fetch(tr.apiUrl, {
+        const resp = await serverFetch(tr.apiUrl, {
           headers: {
             'User-Agent': DEFAULT_UA,
             Accept: 'application/json',
@@ -2551,7 +2562,7 @@ async function queryAniList(
   `;
   const fallbackPool = buildAnizmFallbackItems();
   try {
-    const resp = await fetch('https://graphql.anilist.co', {
+    const resp = await serverFetch('https://graphql.anilist.co', {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Accept: 'application/json'},
       body: JSON.stringify({
@@ -2733,7 +2744,7 @@ interface ArchiveDoc {
 
 async function fetchArchiveDocs(queryExpr: string, sort: string, rows = 16, page = 1): Promise<ArchiveDoc[]> {
   const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(queryExpr)}&fl[]=identifier,title,year,description,subject,addeddate&sort[]=${encodeURIComponent(sort)}&rows=${rows}&page=${Math.max(1, page)}&output=json`;
-  const resp = await fetch(url, {signal: AbortSignal.timeout(6500)});
+  const resp = await serverFetch(url, {signal: AbortSignal.timeout(6500)});
   if (!resp.ok) throw new Error(`Archive HTTP ${resp.status}`);
   const data = (await resp.json()) as {response?: {docs?: ArchiveDoc[]}};
   return data.response?.docs ?? [];
@@ -3085,7 +3096,7 @@ async function probePlayableStream(
       Origin: new URL(referer).origin,
     };
     const isHls = /\.m3u8(?:$|\?)/i.test(rawStreamUrl);
-    const resp = await fetch(rawStreamUrl, {
+    const resp = await serverFetch(rawStreamUrl, {
       method: isHls ? 'GET' : 'HEAD',
       headers,
       signal: AbortSignal.timeout(4000),
@@ -3115,7 +3126,7 @@ async function resolveEmbedUrl(
     return [];
   }
   try {
-    const resp = await fetch(embedUrl, {
+    const resp = await serverFetch(embedUrl, {
       headers: {
         'User-Agent': DEFAULT_UA,
         Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
@@ -3270,7 +3281,7 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
 
   let html = '';
   try {
-    const resp = await fetch(pageUrl, {headers, signal: AbortSignal.timeout(6500)});
+    const resp = await serverFetch(pageUrl, {headers, signal: AbortSignal.timeout(6500)});
     if (!resp.ok) return [];
     html = await resp.text();
   } catch {
@@ -3344,7 +3355,7 @@ async function extractHdFilmLiveSources(pageUrl: string): Promise<StreamVariant[
     await Promise.all(
       Array.from(dataVideoIds).map(async (vid, idx) => {
         try {
-          const vResp = await fetch(`${pageOrigin}/video/${encodeURIComponent(vid)}/`, {
+          const vResp = await serverFetch(`${pageOrigin}/video/${encodeURIComponent(vid)}/`, {
             headers: {
               ...headers,
               'X-Requested-With': 'fetch',
@@ -3469,7 +3480,7 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
   if (tvMazeMatch) {
     const showId = tvMazeMatch[1];
     try {
-      const resp = await fetch(`https://api.tvmaze.com/shows/${showId}/episodes`, {
+      const resp = await serverFetch(`https://api.tvmaze.com/shows/${showId}/episodes`, {
         signal: AbortSignal.timeout(5500),
       });
       if (resp.ok) {
@@ -3507,7 +3518,7 @@ export async function getDetailsForItem(item: MediaItem): Promise<MediaItem | nu
   if (item.url.startsWith('https://archive.org/details/')) {
     const id = item.url.replace('https://archive.org/details/', '').split('/')[0];
     try {
-      const resp = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
+      const resp = await serverFetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
         signal: AbortSignal.timeout(6000),
       });
       if (resp.ok) {
@@ -3621,7 +3632,7 @@ export async function extractMovieStream(item: MediaItem): Promise<StreamResult 
   if (item.url.startsWith('https://archive.org/details/')) {
     const id = item.url.replace('https://archive.org/details/', '').split('/')[0];
     try {
-      const resp = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
+      const resp = await serverFetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
         signal: AbortSignal.timeout(6500),
       });
       if (resp.ok) {

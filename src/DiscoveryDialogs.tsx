@@ -797,7 +797,7 @@ export function RemoteControlDialog({onClose}: {onClose: () => void}) {
                   <Banner
                     status="success"
                     title="LAN sunucusu aktif"
-                    description="Telefonunun tarayıcısında aşağıdaki adresi açıp 6 haneli PIN kodunu gir."
+                    description="Telefonunun tarayıcısında aşağıdaki adresi açıp 4 haneli PIN kodunu gir."
                     collapsible={false}
                   />
                   <VStack gap={2}>

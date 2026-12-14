@@ -1,5 +1,7 @@
 import {GoogleGenAI, Type} from '@google/genai';
 
+const DEFAULT_AI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
@@ -51,7 +53,7 @@ export async function aiRecommend(input: AiRecommendInput): Promise<AiRecommendR
     : '';
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: DEFAULT_AI_MODEL,
     contents: [
       `Kullanıcı isteği: "${input.prompt}"`,
       historyLine,
@@ -137,7 +139,7 @@ export async function aiSummarize(input: AiSummarizeInput): Promise<AiSummarizeR
     .join('\n');
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: DEFAULT_AI_MODEL,
     contents: context,
     config: {
       systemInstruction:

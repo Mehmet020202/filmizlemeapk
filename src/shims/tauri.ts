@@ -14,20 +14,53 @@ export interface TauriEvent<T = unknown> {
 
 let nextEventId = 1;
 
+interface AndroidAppBridge {
+  exitApp?: () => void;
+  saveFile?: (filename: string, contents: string) => string;
+  saveDownloadToDevice?: (id: string, filename: string) => string;
+  getVersion?: () => string;
+}
+
+function androidAppBridge(): AndroidAppBridge | null {
+  return (window as unknown as {OzgurceizleApp?: AndroidAppBridge}).OzgurceizleApp ?? null;
+}
+
+const backButtonListeners = new Set<() => void>();
+if (typeof window !== 'undefined') {
+  (window as unknown as {__ozOnBackPress?: () => boolean}).__ozOnBackPress = () => {
+    if (backButtonListeners.size === 0) return false;
+    for (const cb of backButtonListeners) {
+      try {
+        cb();
+      } catch {
+        // ignore listener errors
+      }
+    }
+    return true;
+  };
+}
+
 export function isTauri(): boolean {
   return false;
 }
 
 export async function getVersion(): Promise<string> {
+  const nativeVersion = androidAppBridge()?.getVersion?.();
+  if (nativeVersion) return nativeVersion;
   return '2.3.0-web';
 }
 
 export async function exit(_code?: number): Promise<void> {
-  // Browser tab cannot programmatically exit
+  androidAppBridge()?.exitApp?.();
 }
 
-export async function onBackButtonPress(_cb?: () => void): Promise<{unregister: () => Promise<void>}> {
-  return {unregister: async () => {}};
+export async function onBackButtonPress(cb?: () => void): Promise<{unregister: () => Promise<void>}> {
+  if (cb) backButtonListeners.add(cb);
+  return {
+    unregister: async () => {
+      if (cb) backButtonListeners.delete(cb);
+    },
+  };
 }
 
 export async function listen<T>(
@@ -191,10 +224,12 @@ async function apiGet<T>(path: string): Promise<T> {
 }
 
 let remoteEventSource: EventSource | null = null;
-let activeRemoteInfo: {running: boolean; url: string; pin: string} = {
+let activeRemoteInfo: {running: boolean; url: string; address: string; pin: string; port: number} = {
   running: false,
   url: '',
+  address: '',
   pin: '',
+  port: 0,
 };
 
 function attachRemoteSse(pin: string) {
@@ -259,12 +294,23 @@ export async function invoke<T = unknown>(cmd: string, args: Record<string, unkn
     case 'subtitle_download':
       return apiPost<T>('/api/ozgur/subtitles/download', args);
     case 'remote_start': {
-      const info = await apiPost<{running: boolean; url: string; pin: string}>('/api/ozgur/remote/start', {
+      const info = await apiPost<{running: boolean; url: string; address?: string; pin: string; port?: number}>('/api/ozgur/remote/start', {
         origin: window.location.origin,
       });
-      activeRemoteInfo = info;
+      let address = info.address ?? '';
+      let port = info.port ?? 0;
+      if (!address && info.url) {
+        try {
+          const parsed = new URL(info.url);
+          address = parsed.hostname;
+          port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+        } catch {
+          // ignore
+        }
+      }
+      activeRemoteInfo = {running: info.running, url: info.url, address, pin: info.pin, port};
       if (info.running && info.pin) attachRemoteSse(info.pin);
-      return info as T;
+      return activeRemoteInfo as T;
     }
     case 'remote_status':
       return activeRemoteInfo as T;
@@ -276,7 +322,7 @@ export async function invoke<T = unknown>(cmd: string, args: Record<string, unkn
       if (activeRemoteInfo.pin) {
         await apiPost('/api/ozgur/remote/stop', {pin: activeRemoteInfo.pin}).catch(() => {});
       }
-      activeRemoteInfo = {running: false, url: '', pin: ''};
+      activeRemoteInfo = {running: false, url: '', address: '', pin: '', port: 0};
       return undefined as T;
     }
     case 'open_watch_together': {
@@ -294,6 +340,8 @@ export async function invoke<T = unknown>(cmd: string, args: Record<string, unkn
     case 'save_backup': {
       const name = String(args.name ?? 'ozgurceizle-yedek.json');
       const contents = String(args.contents ?? '{}');
+      const nativeSaved = androidAppBridge()?.saveFile?.(name, contents);
+      if (nativeSaved) return nativeSaved as T;
       triggerFileDownload(name, contents);
       return name as T;
     }

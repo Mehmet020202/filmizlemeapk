@@ -1,4 +1,5 @@
 import type {EpisodeItem, MediaItem} from './catalog.ts';
+import {serverFetch} from './httpFetch.ts';
 
 export interface LiveChannel {
   id: string;
@@ -253,7 +254,7 @@ export async function getLiveChannels(forceRefresh = false): Promise<LiveChannel
     return cachedLive.list;
   }
   try {
-    const resp = await fetch(PLAYLIST_URL, {signal: AbortSignal.timeout(8000)});
+    const resp = await serverFetch(PLAYLIST_URL, {signal: AbortSignal.timeout(8000)});
     if (resp.ok) {
       const text = await resp.text();
       const {channels} = parseM3uText(text, true);
@@ -272,7 +273,7 @@ export async function loadIptvList(source: IptvSourceInput): Promise<IptvList> {
   if (source.kind === 'm3u') {
     let text = source.text ?? '';
     if (!text && source.url) {
-      const resp = await fetch(source.url, {signal: AbortSignal.timeout(10000)});
+      const resp = await serverFetch(source.url, {signal: AbortSignal.timeout(10000)});
       if (!resp.ok) throw new Error(`M3U listesi alınamadı (HTTP ${resp.status})`);
       text = await resp.text();
     }
@@ -287,9 +288,9 @@ export async function loadIptvList(source: IptvSourceInput): Promise<IptvList> {
   const p = encodeURIComponent(source.password.trim());
   const authUrl = `${base}/player_api.php?username=${u}&password=${p}`;
   const [infoResp, catResp, streamsResp] = await Promise.all([
-    fetch(authUrl, {signal: AbortSignal.timeout(10000)}),
-    fetch(`${authUrl}&action=get_live_categories`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
-    fetch(`${authUrl}&action=get_live_streams`, {signal: AbortSignal.timeout(12000)}),
+    serverFetch(authUrl, {signal: AbortSignal.timeout(10000)}),
+    serverFetch(`${authUrl}&action=get_live_categories`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
+    serverFetch(`${authUrl}&action=get_live_streams`, {signal: AbortSignal.timeout(12000)}),
   ]);
 
   if (!infoResp.ok || !streamsResp.ok) {
@@ -352,9 +353,9 @@ export async function loadIptvVod(source: IptvSourceInput): Promise<IptvVodItem[
   const authUrl = `${base}/player_api.php?username=${u}&password=${p}`;
 
   const [vodResp, vodCatResp, seriesResp] = await Promise.all([
-    fetch(`${authUrl}&action=get_vod_streams`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
-    fetch(`${authUrl}&action=get_vod_categories`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
-    fetch(`${authUrl}&action=get_series`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
+    serverFetch(`${authUrl}&action=get_vod_streams`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
+    serverFetch(`${authUrl}&action=get_vod_categories`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
+    serverFetch(`${authUrl}&action=get_series`, {signal: AbortSignal.timeout(10000)}).catch(() => null),
   ]);
 
   const cats = vodCatResp && vodCatResp.ok
@@ -436,7 +437,7 @@ function unescapeXml(s: string): string {
 
 export async function loadIptvEpg(url: string, queries: EpgQuery[]): Promise<Record<string, Programme[]>> {
   if (!url || queries.length === 0) return {};
-  const resp = await fetch(url, {signal: AbortSignal.timeout(10000)});
+  const resp = await serverFetch(url, {signal: AbortSignal.timeout(10000)});
   if (!resp.ok) return {};
   const xml = await resp.text();
   const nowSec = Math.floor(Date.now() / 1000);

@@ -15,7 +15,9 @@ import {installTvNavigation, isTvForced} from './tv';
 import {getSettings, useSettings, useThemeMode} from './settings';
 import {installErrorLog} from './errorLog';
 import {installPhoneRemoteKeys} from './remoteControl';
+import {installAndroidBackend} from './androidBackend';
 
+installAndroidBackend();
 installErrorLog();
 
 // Uygulama modülleri (geçmiş, listeler…) yüklenirken localStorage'dan okur.

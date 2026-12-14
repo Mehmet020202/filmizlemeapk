@@ -113,6 +113,13 @@ const PHONE_KEYS: Record<string, string> = {
   playpause: 'MediaPlayPause',
   enter: 'Enter',
   backspace: 'Backspace',
+  rewind: 'ArrowLeft',
+  forward: 'ArrowRight',
+  volup: 'ArrowUp',
+  voldown: 'ArrowDown',
+  mute: 'm',
+  fullscreen: 'f',
+  home: 'Home',
 };
 
 function pressKey(target: EventTarget, key: string, type: 'keydown' | 'keyup' = 'keydown'): KeyboardEvent {
@@ -280,6 +287,42 @@ export function installPhoneRemoteKeys(): () => void {
 
   const handleKey = (name: string) => {
     if (name === 'backspace' && deleteBackward()) return;
+    const video = document.querySelector('video');
+    if (video) {
+      if (name === 'rewind') {
+        video.currentTime = Math.max(0, video.currentTime - 10);
+        return;
+      }
+      if (name === 'forward') {
+        const maxTime = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
+        video.currentTime = Math.min(maxTime, video.currentTime + 10);
+        return;
+      }
+      if (name === 'volup') {
+        video.muted = false;
+        video.volume = Math.min(1, video.volume + 0.1);
+        return;
+      }
+      if (name === 'voldown') {
+        video.volume = Math.max(0, video.volume - 0.1);
+        return;
+      }
+      if (name === 'mute') {
+        video.muted = !video.muted;
+        return;
+      }
+      if (name === 'fullscreen') {
+        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+        else void document.documentElement.requestFullscreen().catch(() => {});
+        return;
+      }
+    }
+    if (name === 'home') {
+      for (let i = 0; i < 4; i++) {
+        pressKey(document.activeElement ?? document.body, 'Escape');
+      }
+      return;
+    }
     let active = document.activeElement as HTMLElement | null;
     if (!active || active === document.body) {
       const first = document.querySelector<HTMLElement>('[data-card] button, [data-card] [tabindex], [role="tab"]');

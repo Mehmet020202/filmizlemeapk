@@ -226,6 +226,14 @@ export function attachDownloadSaveHandle(id: string, handle: DownloadFileHandle 
 }
 
 export async function saveDownloadToDevice(id: string, title: string, extFallback = 'mp4'): Promise<void> {
+  const androidBridge = (
+    window as unknown as {OzgurceizleApp?: {saveDownloadToDevice?: (downloadId: string, filename: string) => string}}
+  ).OzgurceizleApp;
+  if (androidBridge?.saveDownloadToDevice) {
+    const safeTitle = title.replace(/[<>:"/\\|?*]/g, ' ').replace(/\s+/g, ' ').trim() || 'ozgurceizle';
+    const savedPath = androidBridge.saveDownloadToDevice(id, `${safeTitle}.${extFallback}`);
+    if (savedPath) return;
+  }
   const endpoint = `/api/ozgur/downloads/file/${encodeURIComponent(id)}?attachment=1`;
   const resp = await fetch(endpoint);
   if (!resp.ok) throw new Error(`Dosya alınamadı (HTTP ${resp.status})`);
