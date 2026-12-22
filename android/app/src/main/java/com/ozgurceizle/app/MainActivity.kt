@@ -46,6 +46,7 @@ import java.io.FileOutputStream
 class MainActivity : Activity() {
     companion object {
         private const val REQ_PICK_FOLDER = 4102
+        private const val REQ_POST_NOTIFICATIONS = 4103
         private const val PREFS_NAME = "ozgur_prefs"
         private const val KEY_TREE_URI = "download_tree_uri"
         private const val KEY_TREE_LABEL = "download_tree_label"
@@ -73,7 +74,16 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        localServer = LocalServer(applicationContext) { file, filename, mime ->
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        localServer = DownloadForegroundService.getOrCreateServer(applicationContext) { file, filename, mime ->
             try {
                 val saved = saveBytesToConfiguredFolder(filename, mime) { out ->
                     FileInputStream(file).use { fis ->
@@ -85,15 +95,17 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "İndirme tamamlandı: $saved", Toast.LENGTH_LONG).show()
+                if (!filename.endsWith(".srt", true) && !filename.endsWith(".vtt", true)) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "İndirme tamamlandı: $saved", Toast.LENGTH_LONG).show()
+                    }
                 }
                 saved
             } catch (_: Exception) {
                 null
             }
         }
-        val port = localServer.start()
+        val port = localServer.port
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -260,9 +272,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun hasValidPersistedTreePermission(uriStr: String?): Boolean {
+        if (uriStr.isNullOrBlank()) return false
+        return try {
+            val target = Uri.parse(uriStr)
+            contentResolver.persistedUriPermissions.any { perm ->
+                perm.uri == target && perm.isWritePermission
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun buildFolderJson(): String {
         val uriStr = prefs.getString(KEY_TREE_URI, null)
-        val hasCustom = !uriStr.isNullOrBlank()
+        val hasCustom = !uriStr.isNullOrBlank() && hasValidPersistedTreePermission(uriStr)
         val label = if (hasCustom) {
             prefs.getString(KEY_TREE_LABEL, null) ?: DEFAULT_FOLDER_LABEL
         } else {
@@ -271,7 +295,7 @@ class MainActivity : Activity() {
         return JSONObject()
             .put("label", label)
             .put("isCustom", hasCustom)
-            .put("uri", uriStr ?: "")
+            .put("uri", if (hasCustom) uriStr ?: "" else "")
             .toString()
     }
 
@@ -664,10 +688,7 @@ class MainActivity : Activity() {
             webView.destroy()
         } catch (_: Exception) {
         }
-        try {
-            localServer.stop()
-        } catch (_: Exception) {
-        }
+        // Keep shared LocalServer alive so active/paused background downloads continue uninterrupted!
         super.onDestroy()
     }
 

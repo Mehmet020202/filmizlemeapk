@@ -40,6 +40,7 @@ import {
   FilmReel,
   FilmSlate,
   GearSix,
+  Globe,
   Keyboard,
   House,
   ImageSquare,
@@ -87,6 +88,7 @@ import {providerDisplayName} from './sourceNames';
 const Player = lazy(() => import('./Player').then(m => ({default: m.Player})));
 const LiveTv = lazy(() => import('./LiveTv').then(m => ({default: m.LiveTv})));
 const IptvLibrary = lazy(() => import('./IptvLibrary').then(m => ({default: m.IptvLibrary})));
+const SeyirTurkHub = lazy(() => import('./SeyirTurkHub').then(m => ({default: m.SeyirTurkHub})));
 const PanicSettings = lazy(() => import('./PanicSettings').then(m => ({default: m.PanicSettings})));
 const QualitySettings = lazy(() => import('./QualitySettings').then(m => ({default: m.QualitySettings})));
 const StatsDialog = lazy(() => import('./StatsDialog').then(m => ({default: m.StatsDialog})));
@@ -123,7 +125,7 @@ import {hasNativePlayer} from './nativePlayer';
 import {initPanicShortcut, usePanicShortcut} from './panic';
 import {FAVORITES_ID, WATCH_LATER_ID, addToList, createList, deleteList, isBuiltInList, listItems, removeFromList, renameList, useLists} from './lists';
 
-type BrowseSection = 'discover' | 'all' | 'movie' | 'series' | 'anime' | 'docs' | 'live' | 'iptv';
+type BrowseSection = 'discover' | 'all' | 'movie' | 'series' | 'anime' | 'seyirturk' | 'docs' | 'live' | 'iptv';
 /** A browse section, or one of the user's lists (`list:<id>`). */
 type Section = BrowseSection | `list:${string}`;
 
@@ -748,8 +750,9 @@ export function App() {
   const showList = activeList !== null && !isSearchView;
   const showLive = section === 'live' && !isSearchView;
   const showIptv = section === 'iptv' && !isSearchView;
+  const showSeyirTurk = section === 'seyirturk' && !isSearchView;
   /** Pages with their own toolbar (no catalog filters or count). */
-  const isOwnPage = showLive || showIptv;
+  const isOwnPage = showLive || showIptv || showSeyirTurk;
   const selectedProviderObj = visibleProviders.find(p => p.id === providerFilter) ?? null;
   const selectedProviderLabel = selectedProviderObj ? providerDisplayName(selectedProviderObj, showSiteNames) : '';
   const sectionTitles: Record<BrowseSection, string> = {
@@ -758,6 +761,7 @@ export function App() {
     movie: t('nav.movies'),
     series: t('nav.series'),
     anime: 'Anime',
+    seyirturk: 'seyirTURK',
     docs: 'Belgesel & NASA',
     live: t('nav.live'),
     iptv: 'IPTV Arşivi',
@@ -883,6 +887,7 @@ export function App() {
   );
   // Telefonda alt çubuğa sığmayanlar "Daha fazla" menüsünde.
   const phoneMoreItems: DropdownMenuOption[] = [
+    {id: 'seyirturk', label: 'seyirTURK (Tüm Siteler)', icon: <Icon icon={Globe} />, onClick: () => goTo('seyirturk')},
     {id: 'anime', label: 'Anime', icon: <Icon icon={Sparkle} />, onClick: () => goTo('anime')},
     {id: 'all', label: t('nav.all'), icon: <Icon icon={SquaresFour} />, onClick: () => goTo('all')},
     {id: 'downloads', label: 'İndirilenler', icon: <Icon icon={DownloadSimple} />, onClick: () => setIsDownloadsOpen(true)},
@@ -902,6 +907,28 @@ export function App() {
     {id: 'settings', label: t('action.settings'), icon: <Icon icon={GearSix} />, onClick: () => setIsSettingsOpen(true)},
   ];
 
+  // Kaynak site seçici menüsü (tek satırda sade site geçişi + seyirTURK)
+  const siteMenuItems: DropdownMenuOption[] = [
+    {
+      id: 'all-sites',
+      label: `Tüm Siteler (${visibleProviders.length})`,
+      icon: <Icon icon={SquaresFour} />,
+      onClick: () => selectProvider('all'),
+    },
+    ...visibleProviders.map(p => ({
+      id: `prov-${p.id}`,
+      label: providerDisplayName(p, showSiteNames),
+      onClick: () => selectProvider(p.id),
+    })),
+    {type: 'divider'},
+    {
+      id: 'open-seyirturk',
+      label: 'seyirTURK (Tüm Siteler)',
+      icon: <Icon icon={Globe} />,
+      onClick: () => goTo('seyirturk'),
+    },
+  ];
+
   const activeFilterCount =
     Number(yearFilter !== 'all') +
     Number(ratingFilter !== '0') +
@@ -915,7 +942,7 @@ export function App() {
   return (
     <AppShell contentPadding={isNarrow ? 3 : 6}>
       <div className={modern.shellWrap}>
-      <VStack gap={4}>
+      <VStack gap={3}>
         <header className={modern.topHeader}>
           <div
             className={modern.brandGroup}
@@ -929,14 +956,17 @@ export function App() {
             <div className={modern.brandText}>
               <span className={modern.brandTitle}>Özgürce İzle</span>
               <span className={modern.brandSub}>
-                {selectedProviderLabel || 'Tüm Kaynaklar'} ·{' '}
-                {effectiveFeedMode === 'latest'
-                  ? isAnizmContext
-                    ? 'Yeni Bölümler'
-                    : 'Son Yüklenenler'
-                  : effectiveFeedMode === 'recommended'
-                    ? 'Tavsiyeler'
-                    : 'Popüler'}
+                {showSeyirTurk
+                  ? 'seyirTURK · Tüm Film & Dizi Siteleri'
+                  : `${selectedProviderLabel || 'Tüm Kaynaklar'} · ${
+                      effectiveFeedMode === 'latest'
+                        ? isAnizmContext
+                          ? 'Yeni Bölümler'
+                          : 'Son Yüklenenler'
+                        : effectiveFeedMode === 'recommended'
+                          ? 'Tavsiyeler'
+                          : 'Popüler'
+                    }`}
               </span>
             </div>
           </div>
@@ -970,14 +1000,6 @@ export function App() {
               title="İndirilenler">
               <Icon icon={DownloadSimple} size="sm" />
               <span className={modern.iconPillLabel}>İndirilenler</span>
-            </button>
-            <button
-              type="button"
-              className={modern.iconPill}
-              onClick={refresh}
-              aria-label={t('action.refresh')}
-              title={t('action.refresh')}>
-              <Icon icon={ArrowsClockwise} size="sm" />
             </button>
             <button
               type="button"
@@ -1115,90 +1137,66 @@ export function App() {
             </Banner>
           )}
         {!isOwnPage && !showList && (
-          <div className={modern.pillRailWrap}>
-            <div className={modern.pillRow} role="navigation" aria-label="Kategoriler ve Akış">
+          <div className={modern.compactToolbar} role="region" aria-label="Akış ve Kaynak Seçimi">
+            <div className={modern.segmentedBar} role="tablist" aria-label="Akış Modu">
               <button
                 type="button"
-                className={`${modern.chip} ${section === 'discover' && !isSearchView ? modern.chipActive : ''}`}
-                onClick={() => goTo('discover')}>
-                <Icon icon={House} size="sm" />
-                {t('nav.home')}
-              </button>
-              <button
-                type="button"
-                className={`${modern.chip} ${section === 'movie' && !isSearchView ? modern.chipActive : ''}`}
-                onClick={() => goTo('movie')}>
-                <Icon icon={FilmSlate} size="sm" />
-                {t('nav.movies')}
-              </button>
-              <button
-                type="button"
-                className={`${modern.chip} ${section === 'series' && !isSearchView ? modern.chipActive : ''}`}
-                onClick={() => goTo('series')}>
-                <Icon icon={Television} size="sm" />
-                {t('nav.series')}
-              </button>
-              <button
-                type="button"
-                className={`${modern.chip} ${section === 'anime' && !isSearchView ? modern.chipActive : ''}`}
-                onClick={() => goTo('anime')}>
-                <Icon icon={Sparkle} size="sm" />
-                Anime
-              </button>
-              <button
-                type="button"
-                className={`${modern.chip} ${section === 'all' && !isSearchView ? modern.chipActive : ''}`}
-                onClick={() => goTo('all')}>
-                <Icon icon={SquaresFour} size="sm" />
-                {t('nav.all')}
-              </button>
-              <span className={modern.pillDivider} aria-hidden="true" />
-              <button
-                type="button"
-                className={`${modern.chip} ${effectiveFeedMode === 'popular' ? modern.chipActive : ''}`}
+                role="tab"
+                aria-selected={effectiveFeedMode === 'popular'}
+                className={`${modern.segBtn} ${effectiveFeedMode === 'popular' ? modern.segBtnActive : ''}`}
                 onClick={() => {
                   setFeedMode('popular');
                   if (isAnizmContext && sortOrder === 'newest') setSortOrder('default');
                 }}>
-                <Icon icon={Sparkle} size="sm" />
                 Popüler
               </button>
               <button
                 type="button"
-                className={`${modern.chip} ${effectiveFeedMode === 'latest' ? modern.chipActive : ''}`}
+                role="tab"
+                aria-selected={effectiveFeedMode === 'latest'}
+                className={`${modern.segBtn} ${effectiveFeedMode === 'latest' ? modern.segBtnActive : ''}`}
                 onClick={() => setFeedMode('latest')}>
-                <Icon icon={Clock} size="sm" />
-                {isAnizmContext ? 'Yeni Bölümler' : 'En Son Yüklenenler'}
+                {isAnizmContext ? 'Yeni Bölümler' : 'Yeni'}
               </button>
               <button
                 type="button"
-                className={`${modern.chip} ${effectiveFeedMode === 'recommended' ? modern.chipActive : ''}`}
+                role="tab"
+                aria-selected={effectiveFeedMode === 'recommended'}
+                className={`${modern.segBtn} ${effectiveFeedMode === 'recommended' ? modern.segBtnActive : ''}`}
                 onClick={() => {
                   setFeedMode('recommended');
                   if (isAnizmContext && sortOrder === 'newest') setSortOrder('default');
                 }}>
-                <Icon icon={Star} size="sm" />
-                {providerFilter === 'hdfilmcehennemi' ? 'Tavsiye Filmler' : 'Tavsiye Edilenler'}
+                Tavsiye
               </button>
             </div>
-            <div className={modern.pillRow} role="region" aria-label="Kaynak Siteler">
+            <div className={modern.toolbarRight}>
+              <DropdownMenu
+                items={siteMenuItems}
+                alignment="end"
+                menuWidth={240}
+                menuMaxHeight={420}
+                renderTrigger={props => (
+                  <button
+                    {...props}
+                    type="button"
+                    className={`${modern.siteTrigger} ${providerFilter !== 'all' ? modern.siteTriggerActive : ''}`}
+                    title="Kaynak site seç">
+                    <span className={modern.liveDot} aria-hidden="true" />
+                    <span className={modern.siteTriggerText}>
+                      {providerFilter === 'all' ? `Siteler (${visibleProviders.length})` : selectedProviderLabel}
+                    </span>
+                  </button>
+                )}
+              />
               <button
                 type="button"
-                className={`${modern.chip} ${modern.chipSoft} ${providerFilter === 'all' ? modern.chipSoftActive : ''}`}
-                onClick={() => selectProvider('all')}>
-                {providerFilter === 'all' && <span className={modern.liveDot} aria-hidden="true" />}
-                Tüm Siteler ({visibleProviders.length})
+                className={modern.iconPill}
+                onClick={refresh}
+                aria-label={t('action.refresh')}
+                title={t('action.refresh')}>
+                <Icon icon={ArrowsClockwise} size="sm" />
               </button>
-              {visibleProviders.map(p => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`${modern.chip} ${modern.chipSoft} ${providerFilter === p.id ? modern.chipSoftActive : ''}`}
-                  onClick={() => selectProvider(p.id)}>
-                  {providerFilter === p.id && <span className={modern.liveDot} aria-hidden="true" />}
-                  {providerDisplayName(p, showSiteNames)}
-                </button>
-              ))}
             </div>
           </div>
         )}
@@ -1242,7 +1240,7 @@ export function App() {
                 </HStack>
               </div>
             )}
-            {!showList && (isFiltersOpen || activeFilterCount > 0) && (
+            {!showList && isFiltersOpen && (
               <div className={modern.filterPanel}>
                 <HStack gap={2} vAlign="center" wrap="wrap">
                   <Selector
@@ -1352,7 +1350,11 @@ export function App() {
             )}
           </VStack>
         )}
-        {showIptv ? (
+        {showSeyirTurk ? (
+          <Suspense fallback={null}>
+            <SeyirTurkHub busyUrl={busyUrl} onOpen={openDetail} />
+          </Suspense>
+        ) : showIptv ? (
           <Suspense fallback={null}>
             <IptvLibrary busyUrl={busyUrl} onOpen={openDetail} />
           </Suspense>
@@ -1629,20 +1631,15 @@ export function App() {
       {!player && (
         <BottomNav label={t('nav.menu')}>
           {bottomSection('discover', t('nav.home'), House)}
-          {bottomSection('series', t('nav.series'), Television)}
           {bottomSection('movie', t('nav.movies'), FilmSlate)}
+          {bottomSection('series', t('nav.series'), Television)}
           {!isPhone && bottomSection('anime', 'Anime', Sparkle)}
+          {!isPhone && bottomSection('seyirturk', 'seyirTURK', Globe)}
           {advanced && !isPhone && bottomSection('docs', 'Belgesel', Planet)}
           {advanced && !isPhone && bottomSection('live', t('nav.live'), Broadcast)}
           {advanced && hasIptv && !isPhone && bottomSection('iptv', 'IPTV Arşivi', FilmReel)}
           {!isPhone && !isNarrow && bottomSection('all', t('nav.all'), SquaresFour)}
-          <BottomNavDivider />
-          <BottomNavItem
-            label={t('search.label')}
-            icon={MagnifyingGlass}
-            isSelected={isSearchView || isSearchVisible}
-            onClick={openSearch}
-          />
+          {!isPhone && <BottomNavDivider />}
           <DropdownMenu
             items={listMenuItems}
             placement="above"
@@ -1652,7 +1649,6 @@ export function App() {
               <BottomNavItem {...props} label={t('nav.lists')} icon={ListBullets} isSelected={Boolean(activeList) && !isSearchView} />
             )}
           />
-          {!isPhone && <BottomNavDivider />}
           {!isPhone && advanced && (
             <BottomNavItem
               label={t('action.random')}
@@ -1662,7 +1658,6 @@ export function App() {
             />
           )}
           {!isPhone && advanced && <BottomNavItem label="Birlikte" icon={UsersThree} onClick={() => openWatchTogether()} />}
-          {!isPhone && <BottomNavItem label={t('action.settings')} icon={GearSix} onClick={() => setIsSettingsOpen(true)} />}
           {!isPhone && <ProfileNavItem />}
           {isPhone && (
             <DropdownMenu
@@ -1671,7 +1666,7 @@ export function App() {
               alignment="end"
               menuWidth={260}
               menuMaxHeight={520}
-              renderTrigger={props => <BottomNavItem {...props} label="Daha fazla" icon={DotsThreeOutline} />}
+              renderTrigger={props => <BottomNavItem {...props} label="Menü" icon={DotsThreeOutline} />}
             />
           )}
         </BottomNav>

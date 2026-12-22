@@ -359,6 +359,10 @@ export async function invoke<T = unknown>(cmd: string, args: Record<string, unkn
       return apiGet<T>('/api/ozgur/downloads');
     case 'download_cancel':
       return apiPost<T>('/api/ozgur/downloads/cancel', args);
+    case 'download_pause':
+      return apiPost<T>('/api/ozgur/downloads/pause', args);
+    case 'download_resume':
+      return apiPost<T>('/api/ozgur/downloads/resume', args);
     case 'download_delete':
       return apiPost<T>('/api/ozgur/downloads/delete', args);
     case 'download_play':

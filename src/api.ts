@@ -132,6 +132,38 @@ export interface EpgQuery {
   names: string[];
 }
 
+export interface SeyirTurkSiteEntry {
+  id: string;
+  slug: string;
+  name: string;
+  image: string;
+}
+
+export interface SeyirTurkGenreEntry {
+  key: string;
+  name: string;
+}
+
+export interface SeyirTurkCategoryEntry {
+  key: string;
+  name: string;
+  requiresVip?: boolean;
+}
+
+export interface SeyirTurkDirectory {
+  mediaType: MediaType;
+  sites: SeyirTurkSiteEntry[];
+  genres: SeyirTurkGenreEntry[];
+  categories: SeyirTurkCategoryEntry[];
+}
+
+export interface SeyirTurkBrowseResult {
+  items: MediaItem[];
+  vipBlocked: boolean;
+  message?: string;
+  hasMore: boolean;
+}
+
 export const api = {
   providers: () =>
     isWebApiEnabled() ? webApiCall<ProviderInfo[]>('GET', '/v1/providers') : invoke<ProviderInfo[]>('get_providers'),
@@ -240,6 +272,35 @@ export const api = {
   seyirTurkLogout: async (): Promise<void> => {
     await fetch('/api/ozgur/seyirturk/logout', {method: 'POST'});
   },
+  seyirTurkDirectory: async (mediaType: MediaType): Promise<SeyirTurkDirectory> => {
+    const res = await fetch(`/api/ozgur/seyirturk/directory?type=${mediaType}`);
+    if (!res.ok) throw new Error((await res.text().catch(() => '')) || `HTTP ${res.status}`);
+    return (await res.json()) as SeyirTurkDirectory;
+  },
+  seyirTurkBrowse: async (params: {
+    mediaType: MediaType;
+    site?: string;
+    siteName?: string;
+    category?: string;
+    genre?: string;
+    query?: string;
+    page?: number;
+    forceRefresh?: boolean;
+  }): Promise<SeyirTurkBrowseResult> => {
+    const qs = new URLSearchParams({
+      type: params.mediaType,
+      site: params.site ?? 'all',
+      category: params.category ?? 'all',
+      genre: params.genre ?? 'all',
+      page: String(params.page ?? 1),
+    });
+    if (params.siteName) qs.set('siteName', params.siteName);
+    if (params.query?.trim()) qs.set('q', params.query.trim());
+    if (params.forceRefresh) qs.set('refresh', '1');
+    const res = await fetch(`/api/ozgur/seyirturk/browse?${qs.toString()}`);
+    if (!res.ok) throw new Error((await res.text().catch(() => '')) || `HTTP ${res.status}`);
+    return (await res.json()) as SeyirTurkBrowseResult;
+  },
   search: (query: string) =>
     isWebApiEnabled()
       ? webApiCall<MediaItem[]>('GET', `/v1/search?q=${encodeURIComponent(query)}`)
@@ -303,10 +364,13 @@ export function playableSources(stream: StreamResult | null): StreamVariant[] {
   ];
 }
 
-/** Kartta kaynağı platform adıyla: "Vega +2"; site adları açıksa gerçek ad. YouTube her zaman adıyla. */
+/** Kartta kaynağı platform adıyla: "Vega +2"; site adları açıksa gerçek ad. YouTube ve seyirTURK her zaman adıyla. */
 export function providerSummary(item: MediaItem): string {
   const extra = item.alternateMatches.length;
-  const name = getSettings().showSiteNames || item.providerId === 'youtube' ? item.providerName : sourceAlias(item.providerId);
+  const name =
+    getSettings().showSiteNames || item.providerId === 'youtube' || item.providerId === 'seyirturk'
+      ? item.providerName
+      : sourceAlias(item.providerId);
   return extra > 0 ? `${name} +${extra}` : name;
 }
 

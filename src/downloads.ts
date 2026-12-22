@@ -148,7 +148,7 @@ export interface DownloadItem {
   id: string;
   title: string;
   kind: 'offline' | 'recording';
-  status: 'queued' | 'downloading' | 'converting' | 'completed' | 'cancelled' | 'failed';
+  status: 'queued' | 'downloading' | 'paused' | 'converting' | 'completed' | 'cancelled' | 'failed';
   filePath: string;
   subtitlePath?: string | null;
   bytesDownloaded: number;
@@ -184,6 +184,7 @@ export interface DownloadVariant {
   label: string;
   height?: number | null;
   bandwidth: number;
+  sizeBytes?: number | null;
 }
 
 export interface DownloadTrack {
@@ -197,6 +198,7 @@ export interface DownloadOptions {
   /** "hls": kalite / ses / altyazı seçilebilir; "file": doğrudan video. */
   kind: 'hls' | 'file';
   sizeBytes?: number | null;
+  durationSec?: number | null;
   acceptRanges?: boolean;
   variants: DownloadVariant[];
   audio: DownloadTrack[];
@@ -230,11 +232,15 @@ export async function playDownload(id: string): Promise<OfflinePlayback> {
 export interface DownloadSettings {
   maxMb: number;
   deleteAfterWatch: boolean;
+  defaultConnections: number;
+  autoSaveToFolder: boolean;
 }
 
 const DEFAULTS: DownloadSettings = {
   maxMb: 4096,
   deleteAfterWatch: false,
+  defaultConnections: 8,
+  autoSaveToFolder: true,
 };
 
 function readSettings(): DownloadSettings {
@@ -248,7 +254,13 @@ function readSettings(): DownloadSettings {
         : DEFAULTS.maxMb;
     const deleteAfterWatch =
       typeof parsed.deleteAfterWatch === 'boolean' ? parsed.deleteAfterWatch : DEFAULTS.deleteAfterWatch;
-    return {maxMb, deleteAfterWatch};
+    const defaultConnections =
+      typeof parsed.defaultConnections === 'number' && [4, 8, 12, 16].includes(parsed.defaultConnections)
+        ? parsed.defaultConnections
+        : DEFAULTS.defaultConnections;
+    const autoSaveToFolder =
+      typeof parsed.autoSaveToFolder === 'boolean' ? parsed.autoSaveToFolder : DEFAULTS.autoSaveToFolder;
+    return {maxMb, deleteAfterWatch, defaultConnections, autoSaveToFolder};
   } catch {
     return DEFAULTS;
   }
@@ -268,6 +280,11 @@ export function updateDownloadSettings(patch: Partial<DownloadSettings>) {
         ? Math.round(patch.maxMb)
         : currentSettings.maxMb,
     deleteAfterWatch: patch.deleteAfterWatch ?? currentSettings.deleteAfterWatch,
+    defaultConnections:
+      patch.defaultConnections !== undefined && Number.isFinite(patch.defaultConnections)
+        ? Math.max(2, Math.min(16, Math.round(patch.defaultConnections)))
+        : currentSettings.defaultConnections,
+    autoSaveToFolder: patch.autoSaveToFolder ?? currentSettings.autoSaveToFolder,
   };
   currentSettings = next;
   try {
@@ -297,10 +314,13 @@ export async function startFastDownload(params: {
   quality?: string;
   connections?: number;
   saveToDevice?: boolean;
+  subtitles?: Array<{url: string; name: string; language: string}>;
+  audio?: Array<{url: string; name: string; language: string}>;
 }): Promise<DownloadItem> {
-  const {maxMb, deleteAfterWatch} = getDownloadSettings();
+  const {maxMb, deleteAfterWatch, defaultConnections, autoSaveToFolder} = getDownloadSettings();
   const id = `offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const saveToDevice = params.saveToDevice ?? true;
+  const saveToDevice = params.saveToDevice ?? autoSaveToFolder;
+  const connections = params.connections ?? defaultConnections;
   return invoke<DownloadItem>('download_start', {
     id,
     title: params.title,
@@ -309,13 +329,15 @@ export async function startFastDownload(params: {
     maxMb,
     deleteAfterWatch,
     saveToDevice,
-    connections: params.connections ?? 8,
+    connections,
     choice: {
       variantUrl: params.url,
       referer: params.referer || undefined,
       quality: params.quality,
-      connections: params.connections ?? 8,
+      connections,
       saveToDevice,
+      subtitles: params.subtitles ?? [],
+      audio: params.audio ?? [],
     },
   });
 }
@@ -326,6 +348,14 @@ export async function listDownloads(): Promise<DownloadItem[]> {
 
 export async function cancelDownload(id: string): Promise<boolean> {
   return invoke<boolean>('download_cancel', {id});
+}
+
+export async function pauseDownload(id: string): Promise<boolean> {
+  return invoke<boolean>('download_pause', {id});
+}
+
+export async function resumeDownload(id: string): Promise<boolean> {
+  return invoke<boolean>('download_resume', {id});
 }
 
 export async function deleteDownload(id: string): Promise<boolean> {

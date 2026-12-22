@@ -8,6 +8,12 @@ html[data-tv] :focus-visible {
   border-radius: 10px;
 }
 
+html[data-tv] button:focus-visible,
+html[data-tv] [role="tab"]:focus-visible {
+  scroll-margin: 48px;
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 0.85);
+}
+
 html[data-tv] [data-card]:focus-within,
 html[data-tv] [data-profile-tile]:focus-within {
   transform: scale(1.03);

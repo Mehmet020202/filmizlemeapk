@@ -3,44 +3,39 @@ import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Layout, LayoutContent, LayoutFooter} from '@astryxdesign/core/Layout';
 import {HStack, VStack} from '@astryxdesign/core/Stack';
 import {Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
 import {Button} from '@astryxdesign/core/Button';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Center} from '@astryxdesign/core/Center';
-import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
 import {CheckboxList, CheckboxListItem} from '@astryxdesign/core/CheckboxList';
-import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
-import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
-import {DownloadSimple, FolderOpen} from '@phosphor-icons/react';
+import {CaretDown, CaretUp, CheckCircle, DownloadSimple, FolderOpen} from '@phosphor-icons/react';
 
 import type {StreamVariant, SubtitleTrack} from './api';
-import {errorText, looksLikeHls} from './api';
+import {looksLikeHls} from './api';
 import {
   canPickDownloadFolder,
   formatBytes,
   getDownloadOptions,
   pickDownloadFolder,
-  resetDownloadFolder,
+  updateDownloadSettings,
   useDownloadFolder,
+  useDownloadSettings,
 } from './downloads';
 import type {DownloadChoice, DownloadOptions} from './downloads';
-import {sourceDisplayName, visibleSite} from './sourceLabel';
+import {sourceDisplayName} from './sourceLabel';
+import modern from './modern.module.css';
 
-const CONNECTION_OPTIONS = [
-  {value: '4', label: '4 Bağlantı (Dengeli)'},
-  {value: '8', label: '8 Bağlantı (Önerilen • IDM Hızlı)'},
-  {value: '16', label: '16 Bağlantı (Maksimum Hız)'},
+const SPEED_PRESETS = [
+  {value: '4', title: 'Normal', sub: '4x bağlantı'},
+  {value: '8', title: 'Hızlı', sub: '8x (Önerilen)'},
+  {value: '12', title: 'En Hızlı', sub: '12x bağlantı'},
 ];
 
 /**
- * IDM tarzı indirme seçenekleri penceresi:
- * - Kaynak / Site / Format seçimi (`sources` varsa)
- * - Dosya boyutu & HTTP Range çoklu bağlantı doğrulaması
- * - HLS kalite seçenekleri, ses / altyazı seçimi
- * - Paralel bağlantı sayısı (4 / 8 / 16) ve cihaza otomatik kaydetme
+ * Sade, tek tıkla anlaşılır indirme penceresi:
+ * 1. Kaynak / Kalite seçimi (varsa)
+ * 2. Kaydedilecek kalıcı klasör (1 satır, değiştirilebilir)
+ * 3. İsteğe bağlı "Gelişmiş" (altyazı / ses / hız)
+ * 4. "Hemen İndir" düğmesi (bekletmeden her zaman aktif)
  */
 export function DownloadChoiceDialog({
   title,
@@ -58,13 +53,12 @@ export function DownloadChoiceDialog({
   referer?: string;
   sources?: StreamVariant[];
   initialSourceIndex?: number;
-  /** Biliniyorsa boyut tahmini için (sn). */
   durationSec?: number;
   sidecarSubtitles: SubtitleTrack[];
   onConfirm: (choice: DownloadChoice) => void;
   onClose: () => void;
 }) {
-  const hasMultipleSources = Boolean(sources && sources.length > 0);
+  const hasMultipleSources = Boolean(sources && sources.length > 1);
   const clampedInitial = sources && sources.length > 0 ? Math.min(Math.max(initialSourceIndex, 0), sources.length - 1) : 0;
   const [selectedSourceIdx, setSelectedSourceIdx] = useState(clampedInitial);
 
@@ -76,34 +70,88 @@ export function DownloadChoiceDialog({
     [activeSource, sidecarSubtitles],
   );
 
+  const dlSettings = useDownloadSettings();
   const [options, setOptions] = useState<DownloadOptions | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(true);
   const [variant, setVariant] = useState('');
-  const [connections, setConnections] = useState('8');
-  const [saveToDevice, setSaveToDevice] = useState(true);
+  const [connections, setConnections] = useState(() =>
+    String([4, 8, 12].includes(dlSettings.defaultConnections) ? dlSettings.defaultConnections : 8),
+  );
+  const [saveToDevice, setSaveToDevice] = useState(() => dlSettings.autoSaveToFolder);
   const [audio, setAudio] = useState<string[]>([]);
   const [subs, setSubs] = useState<string[]>([]);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [sourceSizes, setSourceSizes] = useState<Record<number, number | null>>({});
+
   const folder = useDownloadFolder();
   const folderPickerAvailable = canPickDownloadFolder();
+
+  // Probe MB/GB sizes of available sources in parallel so user sees each source's size right away
+  useEffect(() => {
+    if (!sources || sources.length <= 1) return undefined;
+    let cancelled = false;
+    sources.slice(0, 6).forEach((s, idx) => {
+      if (!s.streamUrl) return;
+      getDownloadOptions(s.streamUrl, s.referer || undefined)
+        .then(opts => {
+          if (cancelled) return;
+          const bytes =
+            opts.sizeBytes && opts.sizeBytes > 0
+              ? opts.sizeBytes
+              : opts.variants[0]?.sizeBytes && opts.variants[0].sizeBytes > 0
+                ? opts.variants[0].sizeBytes
+                : null;
+          setSourceSizes(prev => ({...prev, [idx]: bytes}));
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sources]);
 
   useEffect(() => {
     let cancelled = false;
     setOptions(null);
-    setError(null);
-    getDownloadOptions(activeUrl, activeReferer).then(
-      opts => {
+    setChecking(true);
+    setVariant('');
+    // Pre-select Turkish sidecar subtitles immediately so even instant click includes them
+    const initialTrSubs = activeSidecarSubs
+      .filter(s => /^tr|türk/i.test(`${s.language} ${s.label}`))
+      .map(s => s.file);
+    setSubs(initialTrSubs);
+
+    getDownloadOptions(activeUrl, activeReferer)
+      .then(opts => {
         if (cancelled) return;
         setOptions(opts);
         setVariant(opts.variants[0]?.url ?? activeUrl);
-        setAudio(opts.audio.map(a => a.url));
+        if (opts.audio.length > 0) {
+          const trAud = opts.audio.find(a => /tr|türk|turk|dublaj/i.test(`${a.language} ${a.name}`));
+          const defAud = opts.audio.find(a => a.isDefault);
+          setAudio([(trAud ?? defAud ?? opts.audio[0]).url]);
+        } else {
+          setAudio([]);
+        }
+        const bytes =
+          opts.sizeBytes && opts.sizeBytes > 0
+            ? opts.sizeBytes
+            : opts.variants[0]?.sizeBytes && opts.variants[0].sizeBytes > 0
+              ? opts.variants[0].sizeBytes
+              : null;
+        if (bytes) setSourceSizes(prev => ({...prev, [selectedSourceIdx]: bytes}));
         const all = [
           ...opts.subtitles.map(s => ({url: s.url, lang: s.language, name: s.name})),
           ...activeSidecarSubs.map(s => ({url: s.file, lang: s.language, name: s.label})),
         ];
         setSubs(all.filter(s => /^tr|türk/i.test(`${s.lang} ${s.name}`)).map(s => s.url));
-      },
-      err => !cancelled && setError(errorText(err)),
-    );
+      })
+      .catch(() => {
+        // Ön kontrol başarısız olsa bile doğrudan indirme başlatılabilir
+      })
+      .finally(() => {
+        if (!cancelled) setChecking(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -117,170 +165,242 @@ export function DownloadChoiceDialog({
     return [...fromHls, ...fromStream];
   }, [options, activeSidecarSubs]);
 
-  const estimate = (bandwidth: number) =>
-    durationSec && bandwidth > 0 ? `≈ ${formatBytes((bandwidth / 8) * durationSec)}` : undefined;
+  const effectiveDurationSec = durationSec || options?.durationSec || 0;
+  const estimateVariantBytes = (v: {sizeBytes?: number | null; bandwidth: number}) => {
+    if (v.sizeBytes && v.sizeBytes > 0) return v.sizeBytes;
+    if (effectiveDurationSec > 0 && v.bandwidth > 0) return Math.round((v.bandwidth / 8) * effectiveDurationSec);
+    return null;
+  };
+  const activeChosenVariant = options?.variants.find(x => x.url === variant) ?? options?.variants[0];
+  const activeSizeBytes =
+    (activeChosenVariant ? estimateVariantBytes(activeChosenVariant) : null) ??
+    (options?.sizeBytes && options.sizeBytes > 0 ? options.sizeBytes : null) ??
+    sourceSizes[selectedSourceIdx] ??
+    null;
 
   const confirm = () => {
     const chosenVariant = options?.variants.find(x => x.url === variant) ?? options?.variants[0];
     const targetUrl = options?.kind === 'hls' ? variant || activeUrl : activeUrl;
     const qualityLabel =
       options?.kind === 'hls'
-        ? chosenVariant?.label || activeSource?.quality || 'HLS'
-        : activeSource?.quality || chosenVariant?.label || 'MP4';
+        ? chosenVariant?.label || activeSource?.quality || 'HD'
+        : activeSource?.quality || chosenVariant?.label || 'HD';
     onConfirm({
       variantUrl: targetUrl,
       referer: activeReferer,
       quality: qualityLabel,
       connections: Number(connections) || 8,
       saveToDevice,
-      audio: options ? options.audio.filter(a => audio.includes(a.url)).map(a => ({url: a.url, name: a.name, language: a.language})) : [],
+      audio: options
+        ? options.audio.filter(a => audio.includes(a.url)).map(a => ({url: a.url, name: a.name, language: a.language}))
+        : [],
       subtitles: subtitleChoices.filter(s => subs.includes(s.url)),
     });
   };
 
+  const sizeLabel = activeSizeBytes
+    ? `${options?.kind === 'hls' ? '≈ ' : ''}${formatBytes(activeSizeBytes)}`
+    : checking
+      ? 'Boyut hesaplanıyor…'
+      : '';
+
   return (
-    <Dialog isOpen width={560} maxHeight="90dvh" onOpenChange={open => !open && onClose()}>
+    <Dialog isOpen width={500} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
       <Layout
-        header={<DialogHeader title="IDM Hızlı İndirme Seçenekleri" subtitle={title} onOpenChange={open => !open && onClose()} />}
+        header={<DialogHeader title="Videoyu İndir" subtitle={title} onOpenChange={open => !open && onClose()} />}
         content={
           <LayoutContent>
-            <VStack gap={4}>
+            <VStack gap={3}>
+              {/* 1. Kaydedilecek Klasör (tek satır, net ve kalıcı) */}
+              <div className={modern.dlFolderBar}>
+                <div className={modern.dlFolderInfo}>
+                  <div className={modern.dlFolderIcon} aria-hidden="true">
+                    <Icon icon={FolderOpen} size="sm" />
+                  </div>
+                  <div className={modern.dlFolderText}>
+                    <span className={modern.dlFolderLabel}>Kaydedilecek klasör (kalıcı)</span>
+                    <span className={modern.dlFolderPath}>{folder.label}</span>
+                  </div>
+                </div>
+                {folderPickerAvailable && (
+                  <Button
+                    label="Değiştir"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void pickDownloadFolder().catch(() => undefined)}
+                  />
+                )}
+              </div>
+
+              {/* 2. Kaynak Seçimi (yalnızca birden fazla kaynak varsa göster) */}
               {hasMultipleSources && sources && (
-                <RadioList
-                  label={`Video kaynağı ve kalite seç (${sources.length} kaynak)`}
-                  description="İndirmek istediğin video barındırıcıyı, kaliteyi ve formatı seç. Farklı bir sunucu seçebilirsin."
-                  value={String(selectedSourceIdx)}
-                  onChange={v => v && setSelectedSourceIdx(Number(v))}>
-                  {sources.map((s, i) => {
-                    const site = visibleSite(s.label);
-                    const kind = looksLikeHls(s) ? 'HLS' : 'MP4';
-                    const details = [s.quality || 'HD', kind, site, s.subtitles.length > 0 ? `${s.subtitles.length} altyazı` : null]
-                      .filter(Boolean)
-                      .join(' • ');
-                    return (
-                      <RadioListItem
-                        key={`${s.streamUrl}-${i}`}
-                        value={String(i)}
-                        label={sourceDisplayName(s.label, i)}
-                        description={details}
-                      />
-                    );
-                  })}
-                </RadioList>
-              )}
-
-              {error ? (
-                <Banner status="warning" title="Ön bilgi alınamadı, yine de indirilebilir" description={`${error} — Seçili kaynakla doğrudan IDM indirmesi başlatabilirsin.`} collapsible={false} />
-              ) : !options ? (
-                <Center padding={6}>
-                  <Spinner size="md" label="Sunucu, dosya boyutu ve kalite özellikleri kontrol ediliyor…" />
-                </Center>
-              ) : (
-                <VStack gap={4}>
-                  <HStack gap={2} wrap="wrap" vAlign="center">
-                    <Token
-                      label={options.kind === 'hls' ? 'HLS Çoklu Parça' : 'Doğrudan Video'}
-                      color="blue"
-                      size="sm"
-                    />
-                    {options.sizeBytes && options.sizeBytes > 0 ? (
-                      <Token label={`Dosya boyutu: ${formatBytes(options.sizeBytes)}`} color="green" size="sm" />
-                    ) : (
-                      <Token label="Boyut: Akış sırasında hesaplanır" size="sm" />
-                    )}
-                    <Token
-                      label={
-                        options.kind === 'file' && options.acceptRanges
-                          ? 'Range destekli • Çoklu parça hızlandırma'
-                          : options.kind === 'hls'
-                            ? 'Paralel HLS segment motoru'
-                            : 'Yüksek hızlı akış'
-                      }
-                      color="purple"
-                      size="sm"
-                    />
-                  </HStack>
-
-                  {options.kind === 'hls' && options.variants.length > 1 && (
-                    <RadioList label="Çözünürlük / Kalite" value={variant} onChange={setVariant}>
-                      {options.variants.map(v => (
-                        <RadioListItem key={v.url} value={v.url} label={v.label} description={estimate(v.bandwidth)} />
-                      ))}
-                    </RadioList>
-                  )}
-
-                  <Selector
-                    label="IDM paralel bağlantı sayısı"
-                    description="Dosyayı aynı anda kaç parçaya bölerek indireceğini belirler."
-                    options={CONNECTION_OPTIONS}
-                    value={connections}
-                    onChange={v => setConnections(v ?? '8')}
-                  />
-
-                  {options.audio.length > 0 && (
-                    <CheckboxList
-                      label="Ses kanalları"
-                      description="Seçilen ses parçaları videoya eklenir."
-                      value={audio}
-                      onChange={setAudio}>
-                      {options.audio.map(a => (
-                        <CheckboxListItem
-                          key={a.url}
-                          value={a.url}
-                          label={a.name}
-                          description={a.isDefault ? 'Varsayılan' : undefined}
-                        />
-                      ))}
-                    </CheckboxList>
-                  )}
-
-                  {subtitleChoices.length > 0 && (
-                    <CheckboxList label="Altyazılar" description="Video ile birlikte indirilir." value={subs} onChange={setSubs}>
-                      {subtitleChoices.map(s => (
-                        <CheckboxListItem key={s.url} value={s.url} label={s.name} description={s.language || undefined} />
-                      ))}
-                    </CheckboxList>
-                  )}
-
-                  <Switch
-                    label="İndirme bitince cihaza otomatik kaydet"
-                    description="İndirme tamamlandığında dosya aşağıda seçilen varsayılan klasöre otomatik kaydedilir."
-                    value={saveToDevice}
-                    onChange={setSaveToDevice}
-                  />
-                </VStack>
-              )}
-
-              <Card padding={3}>
                 <VStack gap={2}>
-                  <HStack gap={2} vAlign="center">
-                    <Icon icon={FolderOpen} />
-                    <Text weight="semibold">Kaydedilecek Varsayılan Klasör</Text>
-                  </HStack>
-                  <Text type="supporting" color="secondary">
-                    {folder.label}
+                  <Text weight="semibold" type="supporting">
+                    Kaynak seç ({sources.length})
                   </Text>
-                  {folderPickerAvailable && (
-                    <HStack gap={2} wrap="wrap">
-                      <Button
-                        label="Varsayılan Klasör Seç"
-                        variant="secondary"
-                        size="sm"
-                        icon={<Icon icon={FolderOpen} />}
-                        onClick={() => void pickDownloadFolder().catch(() => undefined)}
-                      />
-                      {folder.isCustom && (
-                        <Button
-                          label="Varsayılana Dön"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => resetDownloadFolder()}
-                        />
-                      )}
-                    </HStack>
-                  )}
+                  <div className={modern.dlSourceList}>
+                    {sources.map((s, i) => {
+                      const active = i === selectedSourceIdx;
+                      const probedBytes = sourceSizes[i];
+                      const sizeBadge = probedBytes && probedBytes > 0 ? `${looksLikeHls(s) ? '≈ ' : ''}${formatBytes(probedBytes)}` : null;
+                      const info = [s.quality || 'HD', looksLikeHls(s) ? 'Hızlı Akış' : 'MP4', s.subtitles.length > 0 ? 'Altyazılı' : null]
+                        .filter(Boolean)
+                        .join(' · ');
+                      return (
+                        <button
+                          key={`${s.streamUrl}-${i}`}
+                          type="button"
+                          className={`${modern.dlSourceOption} ${active ? modern.dlSourceOptionActive : ''}`}
+                          onClick={() => setSelectedSourceIdx(i)}>
+                          <div style={{minWidth: 0, flex: 1}}>
+                            <div className={modern.dlCardTitle}>{sourceDisplayName(s.label, i)}</div>
+                            <div className={modern.dlCardMeta}>{info}</div>
+                          </div>
+                          <HStack gap={2} vAlign="center">
+                            {sizeBadge && <span className={modern.dlSizePill}>{sizeBadge}</span>}
+                            {active && <Icon icon={CheckCircle} size="sm" />}
+                          </HStack>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </VStack>
-              </Card>
+              )}
+
+              {/* 3. Kalite Seçimi (HLS birden fazla çözünürlük sunuyorsa) */}
+              {options?.kind === 'hls' && options.variants.length > 1 && (
+                <VStack gap={2}>
+                  <Text weight="semibold" type="supporting">
+                    Kalite seç
+                  </Text>
+                  <div className={modern.dlSourceList}>
+                    {options.variants.map(v => {
+                      const active = (variant || options.variants[0]?.url) === v.url;
+                      const estBytes = estimateVariantBytes(v);
+                      const est = estBytes ? `≈ ${formatBytes(estBytes)}` : '';
+                      return (
+                        <button
+                          key={v.url}
+                          type="button"
+                          className={`${modern.dlSourceOption} ${active ? modern.dlSourceOptionActive : ''}`}
+                          onClick={() => setVariant(v.url)}>
+                          <div>
+                            <div className={modern.dlCardTitle}>{v.label}</div>
+                          </div>
+                          <HStack gap={2} vAlign="center">
+                            {est && <span className={modern.dlSizePill}>{est}</span>}
+                            {active && <Icon icon={CheckCircle} size="sm" />}
+                          </HStack>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </VStack>
+              )}
+
+              {/* 3b. Ses Dili Seçimi (ayrı ses kanalı varsa — örn. Türkçe Dublaj / Orijinal) */}
+              {options && options.audio.length > 1 && (
+                <VStack gap={2}>
+                  <Text weight="semibold" type="supporting">
+                    Ses dili seç
+                  </Text>
+                  <div className={modern.dlSourceList}>
+                    {options.audio.map(a => {
+                      const active = audio.includes(a.url);
+                      return (
+                        <button
+                          key={a.url}
+                          type="button"
+                          className={`${modern.dlSourceOption} ${active ? modern.dlSourceOptionActive : ''}`}
+                          onClick={() => setAudio([a.url])}>
+                          <div>
+                            <div className={modern.dlCardTitle}>{a.name}</div>
+                            {a.language && <div className={modern.dlCardMeta}>{a.language.toUpperCase()}</div>}
+                          </div>
+                          {active && <Icon icon={CheckCircle} size="sm" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </VStack>
+              )}
+
+              {(sizeLabel || subs.length > 0) && (
+                <HStack gap={2} wrap="wrap" vAlign="center">
+                  {sizeLabel && <span className={modern.dlSizePill}>Boyut: {sizeLabel}</span>}
+                  {subs.length > 0 && (
+                    <Text type="supporting" color="secondary">
+                      + {subs.length} altyazı (.srt) otomatik indirilecek
+                    </Text>
+                  )}
+                </HStack>
+              )}
+
+              {/* 4. İsteğe bağlı Gelişmiş Ayarlar (varsayılan kapalı — kafa karıştırmaz) */}
+              <div>
+                <button
+                  type="button"
+                  className={modern.dlAdvancedToggle}
+                  onClick={() => setShowAdvanced(v => !v)}>
+                  <Icon icon={showAdvanced ? CaretUp : CaretDown} size="sm" />
+                  <span>
+                    Gelişmiş ayarlar (Hız: {connections}x
+                    {subtitleChoices.length > 0 ? ` · ${subs.length} altyazı` : ''})
+                  </span>
+                </button>
+              </div>
+
+              {showAdvanced && (
+                <div className={modern.dlCard}>
+                  <VStack gap={3}>
+                    <VStack gap={1}>
+                      <Text weight="semibold" type="supporting">
+                        İndirme hızı
+                      </Text>
+                      <div className={modern.dlSpeedGrid}>
+                        {SPEED_PRESETS.map(p => (
+                          <button
+                            key={p.value}
+                            type="button"
+                            className={`${modern.dlSpeedBtn} ${connections === p.value ? modern.dlSpeedBtnActive : ''}`}
+                            onClick={() => {
+                              setConnections(p.value);
+                              updateDownloadSettings({defaultConnections: Number(p.value)});
+                            }}>
+                            <strong style={{fontSize: 13}}>{p.title}</strong>
+                            <span style={{fontSize: 11, opacity: 0.78}}>{p.sub}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </VStack>
+
+                    {options && options.audio.length > 0 && (
+                      <CheckboxList label="Ses kanalları" value={audio} onChange={setAudio}>
+                        {options.audio.map(a => (
+                          <CheckboxListItem key={a.url} value={a.url} label={a.name} />
+                        ))}
+                      </CheckboxList>
+                    )}
+
+                    {subtitleChoices.length > 0 && (
+                      <CheckboxList label="Altyazılar" value={subs} onChange={setSubs}>
+                        {subtitleChoices.map(s => (
+                          <CheckboxListItem key={s.url} value={s.url} label={s.name} />
+                        ))}
+                      </CheckboxList>
+                    )}
+
+                    <Switch
+                      label="Bitince klasöre otomatik kaydet"
+                      value={saveToDevice}
+                      onChange={v => {
+                        setSaveToDevice(v);
+                        updateDownloadSettings({autoSaveToFolder: v});
+                      }}
+                    />
+                  </VStack>
+                </div>
+              )}
             </VStack>
           </LayoutContent>
         }
@@ -289,10 +409,9 @@ export function DownloadChoiceDialog({
             <HStack gap={2} hAlign="end">
               <Button label="Vazgeç" variant="ghost" onClick={onClose} />
               <Button
-                label="İndirmeyi Başlat"
+                label="Hemen İndir"
                 variant="primary"
                 icon={<Icon icon={DownloadSimple} />}
-                isDisabled={!options && !error}
                 onClick={confirm}
               />
             </HStack>

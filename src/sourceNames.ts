@@ -43,9 +43,10 @@ const SOURCES: Record<string, readonly [site: string, alias: string]> = {
   koreanturk: ['KoreanTurk', 'Haneul'],
   diziasya: ['DiziAsya', 'Tsuki'],
   animeizle: ['AniKare', 'Yume'],
-  // Kullanıcının kendi IPTV listesi: kendi adıyla.
+  // Kullanıcının kendi IPTV listesi ve seyirTURK hub: kendi adlarıyla.
   iptv: ['IPTV', 'IPTV'],
   xtream: ['IPTV (Xtream)', 'IPTV'],
+  seyirturk: ['seyirTURK', 'seyirTURK'],
 };
 
 /** Tabloda olmayan (yeni eklenen ya da gömülü oynatıcı) kaynaklara sabit bir ad. */

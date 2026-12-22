@@ -46,6 +46,7 @@ import {
 } from './trakt';
 import type {TraktDeviceCode} from './trakt';
 import {providerDisplayName} from './sourceNames';
+import {canPickDownloadFolder, pickDownloadFolder, resetDownloadFolder, useDownloadFolder} from './downloads';
 
 const LANGUAGES: {value: Language; label: string}[] = [
   {value: 'tr', label: 'Türkçe'},
@@ -109,6 +110,8 @@ export function SettingsDialog({
   const [activeId, setActiveId] = useState('appearance');
   const isCompact = useMediaQuery('(max-width: 720px)', false);
   const settings = useSettings();
+  const downloadFolder = useDownloadFolder();
+  const canPickFolder = canPickDownloadFolder();
   const t = useT();
   const [askProfile, setAskProfile] = useState(alwaysAskProfile);
   const health = useProviderHealth();
@@ -340,6 +343,31 @@ export function SettingsDialog({
             value={settings.normalizeVolume}
             onChange={v => updateSettings({normalizeVolume: v})}
           />
+          )}
+          <Heading level={4}>Varsayılan İndirme Klasörü (IDM)</Heading>
+          <Text type="supporting" color="secondary">
+            {downloadFolder.label}
+          </Text>
+          <Text type="supporting" color="secondary">
+            Belirlediğin klasör kalıcı olarak kaydedilir; değiştirmek istemediğin sürece tüm video kaynaklarından yapılan indirmeler hep bu yola iner.
+          </Text>
+          {canPickFolder && (
+            <HStack gap={2} wrap="wrap">
+              <Button
+                label={downloadFolder.isCustom ? 'Varsayılan Klasörü Değiştir' : 'Varsayılan Klasör Seç'}
+                variant="secondary"
+                size="sm"
+                onClick={() => void pickDownloadFolder().catch(() => undefined)}
+              />
+              {downloadFolder.isCustom && (
+                <Button
+                  label="Varsayılana Dön"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => resetDownloadFolder()}
+                />
+              )}
+            </HStack>
           )}
         </VStack>
   );

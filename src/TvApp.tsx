@@ -18,12 +18,18 @@ import {
   ArrowsLeftRight,
   DeviceMobile,
   DotsThreeOutline,
+  DownloadSimple,
+  Globe,
   Shuffle,
   MagnifyingGlass,
   Desktop,
 } from '@phosphor-icons/react';
 
 import type {MediaItem} from './api';
+import {errorText} from './api';
+import {playDownload} from './downloads';
+import type {DownloadItem} from './downloads';
+import {useToast} from '@astryxdesign/core/Toast';
 import {BackdropCard} from './MediaGrid';
 import {TvPosterCard, TvRowInfo} from './TvCards';
 import {PhoneRemoteDialog, shouldOfferPhoneRemote} from './PhoneRemote';
@@ -37,6 +43,8 @@ import {useT} from './i18n';
 
 const DetailPage = lazy(() => import('./DetailPage').then(m => ({default: m.DetailPage})));
 const PersonPage = lazy(() => import('./PersonPage').then(m => ({default: m.PersonPage})));
+const SeyirTurkHub = lazy(() => import('./SeyirTurkHub').then(m => ({default: m.SeyirTurkHub})));
+const DownloadsDialog = lazy(() => import('./DiscoveryDialogs').then(m => ({default: m.DownloadsDialog})));
 
 // Bu modül profil seçildikten sonra yüklenir: o profilin kişisel ayarlarını oku.
 reloadSettings();
@@ -61,8 +69,8 @@ import {TransferDialog} from './TransferDialog';
 import {ProfileSwitcher} from './ProfileSwitcher';
 import {AppContextMenu} from './ContextMenu';
 
-/** Listeler ve robotun seçkisi ana sayfada şerit; ayrı sekmeleri yok. */
-type View = 'home' | 'movie' | 'series' | 'anime' | 'live' | 'search';
+/** Listeler ve robotun seçkisi ana sayfada şerit; seyirTURK kendi tam sekmesinde açılır. */
+type View = 'home' | 'movie' | 'series' | 'anime' | 'seyirturk' | 'live' | 'search';
 
 /** Yatay (arka plan görselli) kart genişliği. */
 const CARD_WIDTH = 220;
@@ -311,11 +319,56 @@ export function TvApp() {
 
   // Gerçek TV'de açılışta, içerikler gelince: "Kontrolleri elinde tutmak ister misin?" (telefon kumandası QR'ı).
   // Bilgisayarda TV düzeni açıkken otomatik çıkmaz; üst menüdeki telefon düğmesiyle açılır.
+  const showToast = useToast();
   const [isPhoneRemoteOpen, setIsPhoneRemoteOpen] = useState(false);
+  const [isDownloadsOpen, setIsDownloadsOpen] = useState(false);
+  const [autoSaveIds, setAutoSaveIds] = useState<string[]>([]);
   const hasCatalog = catalog.length > 0;
   useEffect(() => {
     if (isTv && hasCatalog && shouldOfferPhoneRemote()) setIsPhoneRemoteOpen(true);
   }, [hasCatalog]);
+
+  useEffect(() => {
+    const onDownloadsOpen = (ev: Event) => {
+      const id = (ev as CustomEvent<{autoSaveId?: string}>).detail?.autoSaveId;
+      if (id) setAutoSaveIds(prev => (prev.includes(id) ? prev : [...prev, id]));
+      setIsDownloadsOpen(true);
+    };
+    window.addEventListener('ozgur:downloads-open', onDownloadsOpen);
+    return () => window.removeEventListener('ozgur:downloads-open', onDownloadsOpen);
+  }, []);
+
+  const playOffline = async (item: DownloadItem) => {
+    try {
+      const {videoUrl, subtitles} = await playDownload(item.id);
+      const subs = subtitles.map((s, i) => ({
+        file: s.url,
+        label: s.label,
+        language: s.language,
+        default: i === subtitles.findIndex(x => /^tr|türk/i.test(`${x.language} ${x.label}`)),
+      }));
+      const variant = {
+        label: 'İndirilen dosya',
+        streamUrl: videoUrl,
+        referer: '',
+        quality: item.quality ?? '',
+        isHls: false,
+        subtitles: subs,
+      };
+      setIsDownloadsOpen(false);
+      zs.setPlayer({
+        title: item.title,
+        mediaUrl: videoUrl,
+        stream: {...variant, sources: [variant]},
+        item: null,
+        series: null,
+        episode: null,
+        startIndex: 0,
+      });
+    } catch (err) {
+      showToast({body: `Oynatılamadı: ${errorText(err)}`, type: 'error', uniqueID: 'tv-offline-play'});
+    }
+  };
 
   const changeView = (next: string) => {
     setView(next as View);
@@ -351,6 +404,12 @@ export function TvApp() {
         busyUrl={busyUrl}
         onOpen={play}
       />
+    );
+  } else if (view === 'seyirturk') {
+    body = (
+      <Suspense fallback={<Center padding={8}><Spinner size="lg" label="seyirTURK yükleniyor…" /></Center>}>
+        <SeyirTurkHub busyUrl={busyUrl} onOpen={item => pushPage({kind: 'item', item})} />
+      </Suspense>
     );
   } else if (view === 'live') {
     body = <LiveTvRows onPlay={zs.playLive} cardWidth={CARD_WIDTH + 60} />;
@@ -402,6 +461,7 @@ export function TvApp() {
                   <Tab value="series" label="Diziler" />
                   <Tab value="movie" label="Filmler" />
                   <Tab value="anime" label="Anime" />
+                  <Tab value="seyirturk" label="seyirTURK" icon={<Icon icon={Globe} />} />
                   <Tab value="live" label="Canlı TV" />
                 </TabList>
               </div>
@@ -413,6 +473,12 @@ export function TvApp() {
                     alignment="end"
                     menuWidth={280}
                     items={[
+                      {
+                        id: 'downloads',
+                        label: 'İndirilenler',
+                        icon: <Icon icon={DownloadSimple} />,
+                        onClick: () => setIsDownloadsOpen(true),
+                      },
                       {
                         id: 'random',
                         label: 'Rastgele oynat',
@@ -453,6 +519,15 @@ export function TvApp() {
 
       {isTransferOpen && <TransferDialog onClose={() => setIsTransferOpen(false)} />}
       {isPhoneRemoteOpen && <PhoneRemoteDialog onClose={() => setIsPhoneRemoteOpen(false)} />}
+      {isDownloadsOpen && (
+        <Suspense fallback={null}>
+          <DownloadsDialog
+            autoSaveIds={autoSaveIds}
+            onClose={() => setIsDownloadsOpen(false)}
+            onPlay={item => void playOffline(item)}
+          />
+        </Suspense>
+      )}
 
       {/* Oynatıcı açıkken sayfa gizlenir, kapanınca kaldığı yerden döner. */}
       {topPage && !zs.player && (

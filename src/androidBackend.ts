@@ -9,6 +9,7 @@
 import {setServerFetch} from '../server/httpFetch';
 import {
   PROVIDERS,
+  browseSeyirTurkCatalog,
   extractEpisodeStream,
   extractMovieStream,
   getAnizmStatus,
@@ -20,6 +21,7 @@ import {
   getProviderCookieStatus,
   getProviderHealth,
   getRecommendedCatalog,
+  getSeyirTurkDirectory,
   getSeyirTurkStatus,
   loginSeyirTurkAccount,
   logoutSeyirTurkAccount,
@@ -339,6 +341,23 @@ export function installAndroidBackend(): void {
           }),
         );
         return jsonResponse({ok: true, status});
+      }
+      if (p === '/api/ozgur/seyirturk/directory' && method === 'GET') {
+        const typeParam = urlObj.searchParams.get('type') === 'series' ? 'series' : 'movie';
+        return jsonResponse(await getSeyirTurkDirectory(typeParam));
+      }
+      if (p === '/api/ozgur/seyirturk/browse' && method === 'GET') {
+        const mediaType = urlObj.searchParams.get('type') === 'series' ? 'series' : 'movie';
+        const site = urlObj.searchParams.get('site') ?? 'all';
+        const siteName = urlObj.searchParams.get('siteName') ?? undefined;
+        const category = urlObj.searchParams.get('category') ?? 'all';
+        const genre = urlObj.searchParams.get('genre') ?? 'all';
+        const query = urlObj.searchParams.get('q') ?? '';
+        const page = Math.max(1, Number.parseInt(urlObj.searchParams.get('page') ?? '1', 10) || 1);
+        const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+        return jsonResponse(
+          await browseSeyirTurkCatalog({mediaType, site, siteName, category, genre, query, page, forceRefresh}),
+        );
       }
       if (p === '/api/ozgur/search' && method === 'GET') {
         const q = (urlObj.searchParams.get('q') ?? '').trim();

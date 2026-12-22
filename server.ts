@@ -16,6 +16,8 @@ import {
   getProviderCookieStatus,
   getProviderHealth,
   getRecommendedCatalog,
+  browseSeyirTurkCatalog,
+  getSeyirTurkDirectory,
   getSeyirTurkStatus,
   isSafePublicHttpUrl,
   loginSeyirTurkAccount,
@@ -195,6 +197,31 @@ app.post('/api/ozgur/seyirturk/login', async (req, res) => {
 app.post('/api/ozgur/seyirturk/logout', (_req, res) => {
   const status = logoutSeyirTurkAccount();
   res.json({ok: true, status});
+});
+
+app.get('/api/ozgur/seyirturk/directory', async (req, res) => {
+  try {
+    const mediaType = String(req.query.type ?? 'movie') === 'series' ? 'series' : 'movie';
+    res.json(await getSeyirTurkDirectory(mediaType));
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'seyirTURK dizini alınamadı'});
+  }
+});
+
+app.get('/api/ozgur/seyirturk/browse', async (req, res) => {
+  try {
+    const mediaType = String(req.query.type ?? 'movie') === 'series' ? 'series' : 'movie';
+    const site = String(req.query.site ?? 'all');
+    const siteName = typeof req.query.siteName === 'string' ? req.query.siteName : undefined;
+    const category = String(req.query.category ?? 'all');
+    const genre = String(req.query.genre ?? 'all');
+    const query = String(req.query.q ?? '');
+    const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+    const forceRefresh = String(req.query.refresh ?? '') === '1';
+    res.json(await browseSeyirTurkCatalog({mediaType, site, siteName, category, genre, query, page, forceRefresh}));
+  } catch (err) {
+    res.status(500).json({error: err instanceof Error ? err.message : 'seyirTURK içeriği yüklenemedi'});
+  }
 });
 
 app.post('/api/ozgur/provider/cookie', (req, res) => {

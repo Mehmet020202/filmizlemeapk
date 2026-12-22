@@ -80,6 +80,8 @@ export function SourcePicker({title, stream, isLoading, item, castStartAt = 0, o
         quality: choice.quality || fallbackVariant.quality,
         connections: choice.connections ?? 8,
         saveToDevice: choice.saveToDevice ?? true,
+        subtitles: choice.subtitles,
+        audio: choice.audio,
       });
       attachDownloadSaveHandle(job.id, saveHandle);
       showToast({

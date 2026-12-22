@@ -284,6 +284,23 @@ export async function getDownloadOptions(rawUrl: string, rawReferer?: string) {
   }
 }
 
+function stripFakeImagePrefixIfTs(buf: Buffer): Buffer {
+  if (buf.length < 376) return buf;
+  const hasSyncAt = (pos: number): boolean => {
+    if (pos + 188 >= buf.length) return false;
+    if (buf[pos] !== 0x47 || buf[pos + 188] !== 0x47) return false;
+    return pos + 376 < buf.length ? buf[pos + 376] === 0x47 : true;
+  };
+  if (hasSyncAt(0)) return buf;
+  const scanLimit = Math.min(buf.length - 189, 16384);
+  for (let i = 1; i <= scanLimit; i += 1) {
+    if (hasSyncAt(i)) {
+      return buf.subarray(i);
+    }
+  }
+  return buf;
+}
+
 async function downloadSegmentsParallel(
   segments: string[],
   connections: number,
@@ -300,14 +317,35 @@ async function downloadSegmentsParallel(
     const buffers = await Promise.all(
       batch.map(async segUrl => {
         let lastErr: unknown = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
           try {
             const resp = await fetch(segUrl, {headers, signal});
             if (!resp.ok) throw new Error(`Parça HTTP ${resp.status}`);
-            return Buffer.from(await resp.arrayBuffer());
+            const ct = (resp.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+              throw new Error('Parça yerine HTML sayfası döndü');
+            }
+            const expectedLen = !resp.headers.get('content-encoding')
+              ? Number(resp.headers.get('content-length') || 0)
+              : 0;
+            const raw = Buffer.from(await resp.arrayBuffer());
+            if (raw.length === 0) throw new Error('Boş parça yanıtı');
+            if (expectedLen > 0 && raw.length < expectedLen) {
+              throw new Error(`Eksik parça (${raw.length}/${expectedLen} bayt)`);
+            }
+            if (raw.length >= 15) {
+              const head = raw.subarray(0, Math.min(raw.length, 64)).toString('utf8').trimStart().toLowerCase();
+              if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
+                throw new Error('Parça yerine HTML hata yanıtı döndü');
+              }
+            }
+            return stripFakeImagePrefixIfTs(raw);
           } catch (err) {
             if (signal.aborted) throw err;
             lastErr = err;
+            if (attempt < 3) {
+              await new Promise(r => setTimeout(r, (attempt + 1) * 400));
+            }
           }
         }
         throw lastErr instanceof Error ? lastErr : new Error('Parça indirilemedi');
@@ -438,30 +476,66 @@ async function runIdmRangeDownload(
           return;
         }
         const expected = end - start + 1;
-        const headers = {
-          ...buildHeaders(referer),
-          Range: `bytes=${start}-${end}`,
-        };
-        const resp = await fetch(url, {headers, signal});
-        if (!resp.ok || !resp.body) {
-          throw new Error(`Parça ${idx + 1} HTTP ${resp.status}`);
-        }
         let writtenForChunk = 0;
-        const reader = resp.body.getReader();
-        while (true) {
-          const {done, value} = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          const buf = Buffer.from(value);
-          const offset = start + writtenForChunk;
-          await fh.write(buf, 0, buf.byteLength, offset);
-          writtenForChunk += buf.byteLength;
-          job.bytesDownloaded += buf.byteLength;
-          if (job.chunkProgress) {
-            job.chunkProgress[idx] = Math.min(1, writtenForChunk / expected);
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          if (signal.aborted) throw new Error('İndirme iptal edildi');
+          if (writtenForChunk >= expected) break;
+          const curStart = start + writtenForChunk;
+          try {
+            const headers = {
+              ...buildHeaders(referer),
+              Range: `bytes=${curStart}-${end}`,
+            };
+            const resp = await fetch(url, {headers, signal});
+            const ct = (resp.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+              throw new Error(`Parça ${idx + 1} için video yerine HTML döndü`);
+            }
+            if (resp.status === 206) {
+              const cr = resp.headers.get('content-range') || '';
+              if (cr && !cr.toLowerCase().startsWith(`bytes ${curStart}-`)) {
+                throw new Error(`Parça ${idx + 1} yanlış bayt aralığı (${cr})`);
+              }
+            } else if (!(resp.ok && curStart === 0)) {
+              throw new Error(`Parça ${idx + 1} HTTP ${resp.status}`);
+            }
+            if (!resp.body) {
+              throw new Error(`Parça ${idx + 1} boş yanıt`);
+            }
+            const reader = resp.body.getReader();
+            while (writtenForChunk < expected) {
+              const {done, value} = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              const remaining = expected - writtenForChunk;
+              const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+              const buf = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
+              const offset = start + writtenForChunk;
+              await fh.write(buf, 0, buf.byteLength, offset);
+              writtenForChunk += buf.byteLength;
+              job.bytesDownloaded += buf.byteLength;
+              if (job.chunkProgress) {
+                job.chunkProgress[idx] = Math.min(1, writtenForChunk / expected);
+              }
+              job.progress = Math.min(0.995, job.bytesDownloaded / totalBytes);
+              updateSpeed(entry);
+            }
+            if (writtenForChunk >= expected) {
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+            lastErr = new Error(`Parça ${idx + 1} erken kesildi (${writtenForChunk}/${expected} bayt)`);
+          } catch (err) {
+            if (signal.aborted) throw err;
+            lastErr = err;
           }
-          job.progress = Math.min(0.995, job.bytesDownloaded / totalBytes);
-          updateSpeed(entry);
+          if (attempt < 4) {
+            await new Promise(r => setTimeout(r, (attempt + 1) * 500));
+          }
+        }
+        if (writtenForChunk < expected) {
+          throw lastErr instanceof Error ? lastErr : new Error(`Parça ${idx + 1} eksik indirildi`);
         }
         if (job.chunkProgress) job.chunkProgress[idx] = 1;
         job.completedSegments += 1;
@@ -546,36 +620,97 @@ export function startDownloadJob(params: {
           job.chunkProgress = [0];
           job.totalBytes = probe.sizeBytes;
           job.note = 'Doğrudan yüksek hızlı akış';
-          const ws = fs.createWriteStream(filePath);
-          try {
-            const resp = await fetch(targetUrl, {headers: buildHeaders(effectiveReferer), signal: ac.signal});
-            if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
-            const totalBytes = Number(resp.headers.get('content-length') || probe.sizeBytes || 0);
-            if (totalBytes > 0) job.totalBytes = totalBytes;
-            const reader = resp.body.getReader();
-            while (true) {
-              const {done, value} = await reader.read();
-              if (done) break;
-              if (value) {
-                const buf = Buffer.from(value);
-                if (!ws.write(buf)) await new Promise<void>(r => ws.once('drain', r));
-                job.bytesDownloaded += buf.byteLength;
-                const pct = totalBytes > 0 ? Math.min(0.99, job.bytesDownloaded / totalBytes) : 0.5;
-                job.progress = pct;
-                if (job.chunkProgress) job.chunkProgress[0] = pct;
-                updateSpeed(entry);
+          let writtenTotal = 0;
+          let knownTotal = probe.sizeBytes && probe.sizeBytes > 0 ? probe.sizeBytes : 0;
+          let lastErr: unknown = null;
+          for (let resumeAttempt = 0; resumeAttempt < 8; resumeAttempt += 1) {
+            if (ac.signal.aborted) throw new Error('İndirme iptal edildi');
+            const reqHeaders = buildHeaders(effectiveReferer);
+            if (writtenTotal > 0) reqHeaders.Range = `bytes=${writtenTotal}-`;
+            try {
+              const resp = await fetch(targetUrl, {headers: reqHeaders, signal: ac.signal});
+              const ct = (resp.headers.get('content-type') || '').toLowerCase();
+              if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+                throw new Error('Sunucu video yerine web sayfası döndürdü');
               }
+              if (writtenTotal > 0) {
+                if (resp.status === 206) {
+                  const cr = resp.headers.get('content-range') || '';
+                  if (cr && !cr.toLowerCase().startsWith(`bytes ${writtenTotal}-`)) {
+                    throw new Error(`Sunucu devam etme aralığını reddetti (${cr})`);
+                  }
+                } else if (resp.ok) {
+                  writtenTotal = 0;
+                  job.bytesDownloaded = 0;
+                } else {
+                  throw new Error(`HTTP ${resp.status}`);
+                }
+              } else if (!resp.ok) {
+                throw new Error(`HTTP ${resp.status}`);
+              }
+              if (!resp.body) throw new Error('Boş yanıt');
+
+              if (!knownTotal) {
+                const crMatch = /\/(\d+)$/.exec(resp.headers.get('content-range') || '');
+                const cl = Number(resp.headers.get('content-length') || 0);
+                knownTotal = crMatch ? Number(crMatch[1]) : writtenTotal === 0 ? cl : 0;
+                if (knownTotal > 0) job.totalBytes = knownTotal;
+              }
+
+              const ws = fs.createWriteStream(filePath, {flags: writtenTotal > 0 ? 'a' : 'w'});
+              try {
+                const reader = resp.body.getReader();
+                while (true) {
+                  const {done, value} = await reader.read();
+                  if (done) break;
+                  if (value && value.byteLength > 0) {
+                    const buf = Buffer.from(value);
+                    if (!ws.write(buf)) await new Promise<void>(r => ws.once('drain', r));
+                    writtenTotal += buf.byteLength;
+                    job.bytesDownloaded = writtenTotal;
+                    const pct = knownTotal > 0 ? Math.min(0.995, writtenTotal / knownTotal) : 0.5;
+                    job.progress = pct;
+                    if (job.chunkProgress) job.chunkProgress[0] = pct;
+                    updateSpeed(entry);
+                  }
+                }
+                await new Promise<void>((resolve, reject) => {
+                  ws.end(() => resolve());
+                  ws.on('error', reject);
+                });
+              } catch (e) {
+                ws.destroy();
+                throw e;
+              }
+
+              if (knownTotal <= 0 || writtenTotal >= knownTotal) {
+                lastErr = null;
+                break;
+              }
+              lastErr = new Error(
+                `Bağlantı erken kesildi (${Math.round(writtenTotal / 1048576)} / ${Math.round(knownTotal / 1048576)} MB)`,
+              );
+            } catch (e) {
+              if (ac.signal.aborted) throw e;
+              lastErr = e;
             }
-            await new Promise<void>((resolve, reject) => {
-              ws.end(() => resolve());
-              ws.on('error', reject);
-            });
-            job.completedSegments = 1;
-            if (job.chunkProgress) job.chunkProgress[0] = 1;
-          } catch (e) {
-            ws.destroy();
-            throw e;
+            if (resumeAttempt < 7) {
+              await new Promise(r => setTimeout(r, (resumeAttempt + 1) * 600));
+            }
           }
+          if (knownTotal > 0 && writtenTotal < knownTotal) {
+            try {
+              if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+            } catch {
+              // ignore cleanup
+            }
+            throw lastErr instanceof Error ? lastErr : new Error('İndirme eksik tamamlandı');
+          }
+          if (lastErr && writtenTotal === 0) {
+            throw lastErr instanceof Error ? lastErr : new Error('Doğrudan video indirilemedi');
+          }
+          job.completedSegments = 1;
+          if (job.chunkProgress) job.chunkProgress[0] = 1;
         }
       } else {
         const segments = await resolveHlsSegments(targetUrl, effectiveReferer, ac.signal);

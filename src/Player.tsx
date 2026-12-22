@@ -826,6 +826,7 @@ export function Player({
         subtitleUrl,
         maxMb,
         deleteAfterWatch,
+        saveToDevice: choice?.saveToDevice ?? true,
         connections,
         choice,
       });

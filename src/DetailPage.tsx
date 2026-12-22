@@ -307,6 +307,8 @@ function DetailBody({
         quality: choice.quality || fallback.quality,
         connections: choice.connections ?? 8,
         saveToDevice: choice.saveToDevice ?? true,
+        subtitles: choice.subtitles,
+        audio: choice.audio,
       });
       attachDownloadSaveHandle(job.id, saveHandle);
       showToast({body: `IDM Hızlı İndirme başlatıldı (${choice.connections ?? 8}x bağlantı): ${dlTitle}`, uniqueID: 'detail-fast-dl'});

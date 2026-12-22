@@ -11,7 +11,8 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Center} from '@astryxdesign/core/Center';
 import {Icon} from '@astryxdesign/core/Icon';
-import {DownloadSimple, FolderOpen, Play} from '@phosphor-icons/react';
+import {DownloadSimple, FolderOpen, GearSix, LinkSimple, Pause, Play, Trash} from '@phosphor-icons/react';
+import modern from './modern.module.css';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Link} from '@astryxdesign/core/Link';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -19,6 +20,7 @@ import {Divider} from '@astryxdesign/core/Divider';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
+import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {useToast} from '@astryxdesign/core/Toast';
 
@@ -33,10 +35,13 @@ import {
   formatEta,
   listDownloads,
   attachDownloadSaveHandle,
+  pauseDownload,
   pickDownloadFolder,
   requestDownloadSaveHandle,
   resetDownloadFolder,
+  resumeDownload,
   saveDownloadToDevice,
+  startFastDownload,
   updateDownloadSettings,
   useDownloadFolder,
   useDownloadSettings,
@@ -421,38 +426,6 @@ function percentOf(item: DownloadItem): number {
   return Math.max(0, Math.min(100, Math.round(raw)));
 }
 
-function downloadStatusLabel(item: DownloadItem): string {
-  switch (item.status) {
-    case 'queued':
-      return 'Sırada';
-    case 'downloading': {
-      const pct = percentOf(item);
-      const speed = item.speedBps && item.speedBps > 0 ? `${formatBytes(item.speedBps)}/sn` : null;
-      const eta = item.etaSec ? formatEta(item.etaSec) : null;
-      const bytesInfo =
-        item.totalBytes && item.totalBytes > 0
-          ? `${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}`
-          : formatBytes(item.bytesDownloaded);
-      return [
-        item.totalSegments > 0 ? `İndiriliyor • %${pct} (${item.completedSegments}/${item.totalSegments})` : `İndiriliyor • %${pct}`,
-        bytesInfo,
-        speed,
-        eta,
-      ]
-        .filter(Boolean)
-        .join(' • ');
-    }
-    case 'converting':
-      return "MP4'e dönüştürülüyor…";
-    case 'completed':
-      return 'Tamamlandı';
-    case 'cancelled':
-      return 'İptal edildi';
-    case 'failed':
-      return item.error ? `Hata: ${item.error}` : 'Başarısız';
-  }
-}
-
 /** IDM tarzı çoklu bağlantılı indirme yöneticisi. */
 export function DownloadsDialog({
   onClose,
@@ -471,8 +444,11 @@ export function DownloadsDialog({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [manualUrl, setManualUrl] = useState('');
+  const [manualTitle, setManualTitle] = useState('');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [activeTab, setActiveTab] = useState<'list' | 'link' | 'settings'>('list');
   const autoSavedRef = useRef(new Set<string>());
-  const supported = true;
 
   const triggerSave = useCallback(
     async (item: DownloadItem, askForLocation = false) => {
@@ -546,7 +522,7 @@ export function DownloadsDialog({
     setBusyId(item.id);
     setError(null);
     try {
-      if (item.status === 'queued' || item.status === 'downloading') {
+      if (item.status === 'queued' || item.status === 'downloading' || item.status === 'paused') {
         await cancelDownload(item.id);
       } else {
         await deleteDownload(item.id);
@@ -559,174 +535,373 @@ export function DownloadsDialog({
     }
   };
 
+  const handlePauseResume = async (item: DownloadItem) => {
+    setBusyId(item.id);
+    setError(null);
+    try {
+      if (item.status === 'paused' || item.status === 'failed') {
+        await resumeDownload(item.id);
+      } else {
+        await pauseDownload(item.id);
+      }
+      await refresh();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleManualDownload = async () => {
+    const cleanUrl = manualUrl.trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      setError('Geçerli bir http:// veya https:// video bağlantısı girin (.mp4, .m3u8, .mkv vb.).');
+      return;
+    }
+    setManualBusy(true);
+    setError(null);
+    try {
+      const derivedTitle =
+        manualTitle.trim() ||
+        (() => {
+          try {
+            const p = new URL(cleanUrl).pathname.split('/').filter(Boolean).pop() || 'Video';
+            return decodeURIComponent(p).replace(/\.[a-z0-9]{2,5}$/i, '') || 'Video';
+          } catch {
+            return 'Video';
+          }
+        })();
+      await startFastDownload({
+        title: derivedTitle,
+        url: cleanUrl,
+        connections: settings.defaultConnections,
+        saveToDevice: settings.autoSaveToFolder,
+      });
+      setManualUrl('');
+      setManualTitle('');
+      setActiveTab('list');
+      showToast({body: `İndirme başlatıldı: ${derivedTitle}`, uniqueID: 'manual-idm-dl'});
+      await refresh();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
+  const activeCount = useMemo(
+    () => (items ?? []).filter(i => i.status === 'queued' || i.status === 'downloading' || i.status === 'converting').length,
+    [items],
+  );
+
   return (
-    <Dialog isOpen width={720} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
+    <Dialog isOpen width={640} maxHeight="88dvh" onOpenChange={open => !open && onClose()}>
       <Layout
-        header={<DialogHeader title="IDM Hızlı İndirme Yöneticisi" onOpenChange={open => !open && onClose()} />}
+        header={
+          <DialogHeader
+            title="İndirilenler"
+            subtitle={
+              items && items.length > 0
+                ? `${items.length} video · ${formatBytes(totalBytes)}${activeCount > 0 ? ` · ${activeCount} indiriliyor` : ''}`
+                : 'Videolarını indir ve internetsiz izle'
+            }
+            onOpenChange={open => !open && onClose()}
+          />
+        }
         content={
           <LayoutContent>
-            <VStack gap={4}>
-              <VStack gap={3}>
-                <Heading level={3}>İndirme ayarları</Heading>
-                <VStack gap={2}>
-                  <Text weight="semibold">Varsayılan indirme klasörü</Text>
-                  <Text type="supporting" color="secondary">
-                    {folder.label}
-                  </Text>
-                  {folderPickerAvailable && (
-                    <HStack gap={2} wrap="wrap">
+            <VStack gap={3}>
+              {/* 3 sade sekme: İndirilenler / Link ile İndir / Ayarlar */}
+              <div className={modern.dlTabs} role="tablist" aria-label="İndirme sekmeleri">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'list'}
+                  className={`${modern.dlTabBtn} ${activeTab === 'list' ? modern.dlTabBtnActive : ''}`}
+                  onClick={() => setActiveTab('list')}>
+                  <Icon icon={DownloadSimple} size="sm" />
+                  <span>İndirilenler{items && items.length > 0 ? ` (${items.length})` : ''}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'link'}
+                  className={`${modern.dlTabBtn} ${activeTab === 'link' ? modern.dlTabBtnActive : ''}`}
+                  onClick={() => setActiveTab('link')}>
+                  <Icon icon={LinkSimple} size="sm" />
+                  <span>Link ile İndir</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'settings'}
+                  className={`${modern.dlTabBtn} ${activeTab === 'settings' ? modern.dlTabBtnActive : ''}`}
+                  onClick={() => setActiveTab('settings')}>
+                  <Icon icon={GearSix} size="sm" />
+                  <span>Ayarlar</span>
+                </button>
+              </div>
+
+              {error && <Banner status="error" title="İşlem yapılamadı" description={error} collapsible={false} />}
+
+              {/* SEKME 1: İNDİRİLENLER (anında görünür, tertemiz kartlar) */}
+              {activeTab === 'list' && (
+                <VStack gap={3}>
+                  {/* Tek satır kalıcı klasör çubuğu */}
+                  <div className={modern.dlFolderBar}>
+                    <div className={modern.dlFolderInfo}>
+                      <div className={modern.dlFolderIcon} aria-hidden="true">
+                        <Icon icon={FolderOpen} size="sm" />
+                      </div>
+                      <div className={modern.dlFolderText}>
+                        <span className={modern.dlFolderLabel}>Kayıt klasörü (kalıcı)</span>
+                        <span className={modern.dlFolderPath}>{folder.label}</span>
+                      </div>
+                    </div>
+                    {folderPickerAvailable && (
                       <Button
-                        label="Varsayılan Klasör Seç"
+                        label={folder.isCustom ? 'Değiştir' : 'Klasör Seç'}
                         variant="secondary"
                         size="sm"
-                        icon={<Icon icon={FolderOpen} />}
                         onClick={() => void pickDownloadFolder().catch(() => undefined)}
                       />
-                      {folder.isCustom && (
-                        <Button
-                          label="Varsayılana Dön"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => resetDownloadFolder()}
-                        />
-                      )}
-                    </HStack>
+                    )}
+                  </div>
+
+                  {items === null ? (
+                    <Center padding={6}>
+                      <Spinner size="md" label="İndirilenler yükleniyor" />
+                    </Center>
+                  ) : items.length === 0 ? (
+                    <EmptyState
+                      isCompact
+                      title="Henüz indirdiğin video yok"
+                      description="İstediğin bir film veya diziyi açıp “Hızlı İndir” butonuna basman yeterli. İndirilenler burada görünür ve seçtiğin klasöre otomatik kaydedilir."
+                    />
+                  ) : (
+                    <VStack gap={2}>
+                      {items.map(item => {
+                        const active = item.status === 'queued' || item.status === 'downloading' || item.status === 'converting';
+                        const paused = item.status === 'paused';
+                        const inProgress = active || paused;
+                        const pct = percentOf(item);
+                        const speedText = active && item.speedBps && item.speedBps > 0 ? `${formatBytes(item.speedBps)}/sn` : '';
+                        const etaText = active && item.etaSec ? formatEta(item.etaSec) : '';
+                        const sizeText =
+                          item.totalBytes && item.totalBytes > 0
+                            ? inProgress
+                              ? `${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}`
+                              : formatBytes(item.totalBytes)
+                            : item.bytesDownloaded > 0
+                              ? formatBytes(item.bytesDownloaded)
+                              : '';
+
+                        return (
+                          <div key={item.id} className={modern.dlCard}>
+                            <div className={modern.dlCardTop}>
+                              <div style={{minWidth: 0, flex: 1}}>
+                                <div className={modern.dlCardTitle}>{item.title}</div>
+                                <div className={modern.dlCardMeta}>
+                                  {paused
+                                    ? [sizeText, `%${pct} · Duraklatıldı`].filter(Boolean).join(' · ')
+                                    : active
+                                      ? [sizeText, speedText, etaText].filter(Boolean).join(' · ') || 'Bağlanıyor…'
+                                      : item.status === 'completed'
+                                        ? [
+                                            item.quality,
+                                            sizeText,
+                                            (item.subtitles?.length ?? 0) > 0 ? 'Altyazılı' : null,
+                                            item.savedPath ? `Klasör: ${item.savedPath}` : null,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(' · ')
+                                        : item.status === 'failed'
+                                          ? item.error || 'İndirme başarısız oldu'
+                                          : 'İptal edildi'}
+                                </div>
+                              </div>
+                              <span
+                                className={`${modern.dlStatusPill} ${
+                                  item.status === 'completed'
+                                    ? modern.dlStatusOk
+                                    : paused
+                                      ? modern.dlStatusPaused
+                                      : active
+                                        ? modern.dlStatusActive
+                                        : modern.dlStatusErr
+                                }`}>
+                                {item.status === 'completed'
+                                  ? 'İndirildi'
+                                  : paused
+                                    ? 'Duraklatıldı'
+                                    : item.status === 'queued'
+                                      ? 'Sırada'
+                                      : active
+                                        ? `%${pct}`
+                                        : item.status === 'cancelled'
+                                          ? 'İptal'
+                                          : 'Hata'}
+                              </span>
+                            </div>
+
+                            {inProgress && <ProgressBar label={item.title} isLabelHidden value={pct} max={100} />}
+
+                            <div className={modern.dlActionsRow}>
+                              {(item.status === 'downloading' || item.status === 'queued' || paused || item.status === 'failed') && (
+                                <Button
+                                  label={paused || item.status === 'failed' ? 'Devam Et' : 'Duraklat'}
+                                  variant={paused || item.status === 'failed' ? 'primary' : 'secondary'}
+                                  size="sm"
+                                  icon={<Icon icon={paused || item.status === 'failed' ? Play : Pause} size="sm" />}
+                                  isLoading={busyId === item.id}
+                                  onClick={() => void handlePauseResume(item)}
+                                />
+                              )}
+                              {item.status === 'completed' && onPlay && (
+                                <Button
+                                  label="İzle"
+                                  variant="primary"
+                                  size="sm"
+                                  icon={<Icon icon={Play} size="sm" />}
+                                  onClick={() => onPlay(item)}
+                                />
+                              )}
+                              {item.status === 'completed' && !item.savedPath && (
+                                <Button
+                                  label="Klasöre Kaydet"
+                                  variant="secondary"
+                                  size="sm"
+                                  isLoading={savingId === item.id}
+                                  icon={<Icon icon={DownloadSimple} size="sm" />}
+                                  onClick={() => void triggerSave(item, true)}
+                                />
+                              )}
+                              <Button
+                                label={inProgress ? 'İptal Et' : 'Sil'}
+                                variant="ghost"
+                                size="sm"
+                                icon={!inProgress ? <Icon icon={Trash} size="sm" /> : undefined}
+                                isLoading={busyId === item.id}
+                                onClick={() => void handleAction(item)}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </VStack>
                   )}
                 </VStack>
-                <Selector
-                  label="Depolama sınırı"
-                  description="Yeni çevrimdışı indirmeler için toplam disk üst sınırı."
-                  options={STORAGE_LIMIT_OPTIONS}
-                  value={String(settings.maxMb)}
-                  onChange={v => updateDownloadSettings({maxMb: Number(v ?? '4096') || 0})}
-                />
-                <Switch
-                  label="İzlendikten sonra otomatik sil"
-                  description="İndirilen içerik izlenip bitince depolama alanı açmak için işaretlenir."
-                  value={settings.deleteAfterWatch}
-                  onChange={v => updateDownloadSettings({deleteAfterWatch: v})}
-                />
-              </VStack>
-              <Divider />
-              <HStack gap={2} vAlign="center">
-                <StackItem size="fill">
-                  <HStack gap={2} vAlign="center">
-                    <Heading level={3}>İndirme Kuyruğu</Heading>
-                    {items && items.length > 0 && <Token label={`${items.length} dosya • ${formatBytes(totalBytes)}`} size="sm" />}
-                  </HStack>
-                </StackItem>
-                <Button label="Yenile" variant="ghost" size="sm" onClick={() => void refresh()} />
-              </HStack>
-              {error && <Banner status="error" title="İndirme hatası" description={error} collapsible={false} />}
-              {!supported ? (
-                <EmptyState
-                  isCompact
-                  title="Masaüstü uygulaması gerekli"
-                  description="Çevrimdışı indirme özelliği yalnızca masaüstü uygulamasında çalışır."
-                />
-              ) : items === null ? (
-                <Center padding={6}>
-                  <Spinner size="md" label="İndirilenler yükleniyor" />
-                </Center>
-              ) : items.length === 0 ? (
-                <EmptyState
-                  isCompact
-                  title="Henüz indirilen içerik yok"
-                  description="Herhangi bir film veya bölümde “Hızlı İndir” düğmesine basarak kaynak, kalite ve IDM bağlantı sayısını seçip indirebilirsin."
-                />
-              ) : (
-                <List hasDividers>
-                  {items.map(item => {
-                    const active = item.status === 'queued' || item.status === 'downloading' || item.status === 'converting';
-                    const pct = percentOf(item);
-                    const fileType = item.filePath.toLowerCase().endsWith('.mp4')
-                      ? 'MP4'
-                      : item.filePath.toLowerCase().endsWith('.m4v')
-                        ? 'M4V'
-                        : item.filePath
-                          ? 'TS'
-                          : null;
-                    const extras =
-                      item.status === 'completed'
-                        ? [
-                            fileType,
-                            item.quality,
-                            item.totalBytes && item.totalBytes > 0
-                              ? formatBytes(item.totalBytes)
-                              : formatBytes(item.bytesDownloaded),
-                            (item.audioLabels?.length ?? 0) > 1 ? `${item.audioLabels!.length} ses` : null,
-                            (item.subtitles?.length ?? 0) > 0 ? `${item.subtitles!.length} altyazı` : null,
-                          ]
-                        : [item.quality, item.connections ? `${item.connections}x IDM` : null];
+              )}
 
-                    return (
-                      <ListItem
-                        key={item.id}
-                        align="start"
-                        label={
-                          <HStack gap={2} vAlign="center" wrap="wrap">
-                            <Text weight="semibold">{item.title}</Text>
-                            {item.connections && item.connections > 1 && (
-                              <Token label={`${item.connections}x Bağlantı`} size="sm" color="blue" />
-                            )}
-                            {item.status === 'completed' && <Token label="Hazır" size="sm" color="green" />}
-                          </HStack>
-                        }
-                        description={
-                          <VStack gap={2} className="w-full pt-1">
-                            <Text type="supporting" color="secondary">
-                              {[downloadStatusLabel(item), ...extras, item.note].filter(Boolean).join(' • ')}
-                            </Text>
-                            {active && <ProgressBar label={item.title} isLabelHidden value={pct} max={100} />}
-                            {active && item.chunkProgress && item.chunkProgress.length > 1 && (
-                              <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 w-full pt-0.5">
-                                {item.chunkProgress.map((cp, idx) => (
-                                  <ProgressBar
-                                    key={idx}
-                                    label={`Parça ${idx + 1}`}
-                                    isLabelHidden
-                                    value={Math.max(0, Math.min(100, Math.round(cp * 100)))}
-                                    max={100}
-                                  />
-                                ))}
-                              </div>
-                            )}
-                          </VStack>
-                        }
-                        endContent={
-                          <HStack gap={1} vAlign="center">
-                            {item.status === 'completed' && onPlay && (
-                              <Button
-                                label="Oynat"
-                                variant="primary"
-                                size="sm"
-                                icon={<Icon icon={Play} />}
-                                onClick={() => onPlay(item)}
-                              />
-                            )}
-                            {item.status === 'completed' && (
-                              <Button
-                                label="Cihaza Kaydet"
-                                variant="secondary"
-                                size="sm"
-                                isLoading={savingId === item.id}
-                                icon={<Icon icon={DownloadSimple} />}
-                                onClick={() => void triggerSave(item, true)}
-                              />
-                            )}
-                            <Button
-                              label={active ? 'İptal et' : 'Sil'}
-                              variant={active ? 'secondary' : 'ghost'}
-                              size="sm"
-                              isLoading={busyId === item.id}
-                              onClick={() => void handleAction(item)}
-                            />
-                          </HStack>
-                        }
+              {/* SEKME 2: LİNK İLE İNDİR */}
+              {activeTab === 'link' && (
+                <div className={modern.dlCard}>
+                  <VStack gap={3}>
+                    <div>
+                      <div className={modern.dlCardTitle}>Video bağlantısı yapıştır</div>
+                      <div className={modern.dlCardMeta}>
+                        Herhangi bir MP4 veya yayın (m3u8) bağlantısını yapıştır; seçili klasöre yüksek hızla insin.
+                      </div>
+                    </div>
+                    <TextInput
+                      label="Video adresi"
+                      placeholder="https://..."
+                      value={manualUrl}
+                      onChange={setManualUrl}
+                      onEnter={() => void handleManualDownload()}
+                      width="100%"
+                    />
+                    <TextInput
+                      label="Dosya adı (isteğe bağlı)"
+                      placeholder="Örn. Film Adı"
+                      value={manualTitle}
+                      onChange={setManualTitle}
+                      onEnter={() => void handleManualDownload()}
+                      width="100%"
+                    />
+                    <HStack gap={2} hAlign="end">
+                      <Button
+                        label={manualBusy ? 'Başlatılıyor…' : 'İndirmeyi Başlat'}
+                        variant="primary"
+                        icon={<Icon icon={DownloadSimple} />}
+                        isDisabled={manualBusy || !manualUrl.trim()}
+                        onClick={() => void handleManualDownload()}
                       />
-                    );
-                  })}
-                </List>
+                    </HStack>
+                  </VStack>
+                </div>
+              )}
+
+              {/* SEKME 3: AYARLAR */}
+              {activeTab === 'settings' && (
+                <VStack gap={3}>
+                  <div className={modern.dlCard}>
+                    <VStack gap={2}>
+                      <div className={modern.dlCardTitle}>Varsayılan İndirme Klasörü</div>
+                      <div className={modern.dlCardMeta}>{folder.label}</div>
+                      <div className={modern.dlCardMeta}>
+                        Bir kez seçtiğinde kalıcı olur; değiştirmek istemediğin sürece tüm indirmeler hep bu yola kaydedilir.
+                      </div>
+                      {folderPickerAvailable && (
+                        <HStack gap={2} wrap="wrap">
+                          <Button
+                            label={folder.isCustom ? 'Klasörü Değiştir' : 'Klasör Seç'}
+                            variant="primary"
+                            size="sm"
+                            icon={<Icon icon={FolderOpen} size="sm" />}
+                            onClick={() => void pickDownloadFolder().catch(() => undefined)}
+                          />
+                          {folder.isCustom && (
+                            <Button
+                              label="Varsayılana Dön"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => resetDownloadFolder()}
+                            />
+                          )}
+                        </HStack>
+                      )}
+                    </VStack>
+                  </div>
+
+                  <div className={modern.dlCard}>
+                    <VStack gap={2}>
+                      <div className={modern.dlCardTitle}>İndirme Hızı</div>
+                      <div className={modern.dlSpeedGrid}>
+                        {[
+                          {v: 4, title: 'Normal', sub: '4x bağlantı'},
+                          {v: 8, title: 'Hızlı', sub: '8x (Önerilen)'},
+                          {v: 12, title: 'En Hızlı', sub: '12x bağlantı'},
+                        ].map(opt => (
+                          <button
+                            key={opt.v}
+                            type="button"
+                            className={`${modern.dlSpeedBtn} ${settings.defaultConnections === opt.v ? modern.dlSpeedBtnActive : ''}`}
+                            onClick={() => updateDownloadSettings({defaultConnections: opt.v})}>
+                            <strong style={{fontSize: 13}}>{opt.title}</strong>
+                            <span style={{fontSize: 11, opacity: 0.78}}>{opt.sub}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </VStack>
+                  </div>
+
+                  <div className={modern.dlCard}>
+                    <VStack gap={3}>
+                      <Selector
+                        label="Depolama sınırı"
+                        options={STORAGE_LIMIT_OPTIONS}
+                        value={String(settings.maxMb)}
+                        onChange={v => updateDownloadSettings({maxMb: Number(v ?? '4096') || 0})}
+                      />
+                      <Switch
+                        label="İzlendikten sonra otomatik sil"
+                        value={settings.deleteAfterWatch}
+                        onChange={v => updateDownloadSettings({deleteAfterWatch: v})}
+                      />
+                    </VStack>
+                  </div>
+                </VStack>
               )}
             </VStack>
           </LayoutContent>
